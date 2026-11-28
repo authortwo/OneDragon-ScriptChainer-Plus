@@ -300,6 +300,15 @@ function formatSpan(seconds) {
   return `${value} 秒`;
 }
 
+// 与后端 ScriptConfig.script_display_name 保持一致：显示名优先，否则回落脚本文件名
+function displayNameOf(script) {
+  if (script.display_name) return script.display_name;
+  const path = script.script_path || '';
+  if (!path) return '(未设置)';
+  const parts = String(path).split(/[\\/]/);
+  return parts[parts.length - 1] || '(未设置)';
+}
+
 function stripDerived(scripts) {
   return scripts.map((script) => {
     const copy = { ...script };
@@ -473,15 +482,32 @@ function ChainsPage({ data, refresh, notify }) {
   };
 
   const duplicate = (index) => {
+    const source = scripts[index];
+    if (!source) return;
+    const base = displayNameOf(source);
+    const used = new Set(scripts.map((item) => displayNameOf(item)));
+    let name = `${base} 副本`;
+    let n = 2;
+    while (used.has(name)) name = `${base} 副本 ${n++}`;
     setScripts((list) => {
       const next = list.slice();
-      next.splice(index + 1, 0, { ...list[index] });
+      next.splice(index + 1, 0, { ...source, display_name: name, script_display_name: name });
       return next;
     });
+    // 和新增脚本保持一致：复制后直接打开副本，方便立即改名
+    setEditing(index + 1);
   };
 
   const updateScript = (index, patch) => {
-    setScripts((list) => list.map((item, i) => (i === index ? { ...item, ...patch } : item)));
+    setScripts((list) => list.map((item, i) => {
+      if (i !== index) return item;
+      const updated = { ...item, ...patch };
+      // 卡片标题读的是派生字段，改名时同步刷新，否则看起来像改不动
+      if (Object.prototype.hasOwnProperty.call(patch, 'display_name')) {
+        updated.script_display_name = displayNameOf(updated);
+      }
+      return updated;
+    }));
   };
 
   const enabledCount = scripts.filter((item) => item.enabled).length;
