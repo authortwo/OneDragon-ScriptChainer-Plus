@@ -161,6 +161,13 @@ class ScriptConfig:
     launcher_mode: bool = False
     run_timeout_seconds: int = 3600
     check_done: str = ''
+    done_patterns: list[str] = field(default_factory=list)
+    """日志完成标志（正则，逐行匹配脚本输出）。
+
+    命中任意一条即视为任务完成，用于「任务跑完但进程不退出」的脚本
+    （如 Maa 系工具跑完停在 GUI），避免被无日志超时误判成未响应。
+    留空表示只用 check_done 的进程判据。
+    """
     kill_script_after_done: bool = True
     kill_game_after_done: bool = True
     kill_process_tree: bool = True
@@ -197,6 +204,15 @@ class ScriptConfig:
             retries = 0
         self.no_log_max_retries = max(0, retries)
 
+        # 完成标志允许写成多行字符串（界面 textarea）或列表，统一成去空白的字符串列表
+        if isinstance(self.done_patterns, str):
+            raw_patterns: list[str] = self.done_patterns.splitlines()
+        elif isinstance(self.done_patterns, (list, tuple)):
+            raw_patterns = [str(item) for item in self.done_patterns if item is not None]
+        else:
+            raw_patterns = []
+        self.done_patterns = [item.strip() for item in raw_patterns if item and item.strip()]
+
         # 日志规则按字典保存，允许留空表示使用默认行为
         if not isinstance(self.fail_fast, dict):
             self.fail_fast = {}
@@ -209,6 +225,8 @@ class ScriptConfig:
         """序列化为字典（排除 idx 与空规则，避免污染配置文件）。"""
         d = asdict(self)
         d.pop('idx', None)
+        if not d.get('done_patterns'):
+            d.pop('done_patterns', None)
         if not d.get('fail_fast'):
             d.pop('fail_fast', None)
         if not d.get('stall'):
@@ -368,6 +386,13 @@ def _collect_script_warnings(raw_script_list: list[dict]) -> list[str]:
                     f'脚本「{name}」的 no_log_timeout_seconds 为 {raw.get("no_log_timeout_seconds")!r}，'
                     f'已按默认值 {DEFAULT_NO_LOG_TIMEOUT_SECONDS} 秒处理。'
                     '该保护不允许关闭，如需放宽请填写更大的秒数'
+                )
+        done_patterns = raw.get('done_patterns') or []
+        if isinstance(done_patterns, (list, tuple, str)) and done_patterns:
+            if raw.get('kill_script_after_done') is False:
+                warnings.append(
+                    f'脚本「{name}」配了完成标志但没有开启「完成后关闭脚本」，'
+                    '命中后脚本进程会继续留在后台，可能和后续脚本抢游戏进程'
                 )
     return warnings
 

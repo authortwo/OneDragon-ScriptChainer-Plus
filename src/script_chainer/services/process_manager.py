@@ -209,6 +209,26 @@ def _is_under_dir(path: str, directory: str) -> bool:
     return True
 
 
+def _protected_pids() -> set[int]:
+    """当前进程及其祖先进程的 PID，兜底清理时永远跳过。
+
+    venv 的 ``python.exe`` 往往只是个 stub（真实解释器是它的子进程），
+    杀掉父 stub 会连当前 runner 一起带走，所以按祖先链保护。
+    """
+    pids = {os.getpid()}
+    try:
+        parent = psutil.Process().parent()
+    except psutil.Error:
+        return pids
+    while parent is not None:
+        pids.add(parent.pid)
+        try:
+            parent = parent.parent()
+        except psutil.Error:
+            break
+    return pids
+
+
 def find_processes_under_dir(
     directory: str,
     name_prefixes: tuple[str, ...] = ('python',),
@@ -223,15 +243,15 @@ def find_processes_under_dir(
         name_prefixes: 进程名前缀（小写比较），默认匹配 python/pythonw。
 
     Returns:
-        匹配的进程列表（已排除当前进程）。
+        匹配的进程列表（已排除当前进程及其祖先）。
     """
     if not directory:
         return []
 
-    current_pid = os.getpid()
+    protected = _protected_pids()
     matched: list[psutil.Process] = []
     for proc in psutil.process_iter(['pid', 'name', 'exe']):
-        if proc.pid == current_pid:
+        if proc.pid in protected:
             continue
         try:
             name = (proc.info.get('name') or '').lower()

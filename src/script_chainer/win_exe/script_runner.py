@@ -109,6 +109,8 @@ class _RunMonitorState:
     game_ever_existed: bool = False
     last_log_time: float | None = None
     first_error: str = ''
+    done_matched: str = ''
+    """命中的完成标志原文（脚本输出里匹配 done_patterns 的那一行）。"""
     warnings: list[str] = field(default_factory=list)
     """按 ``fail_fast.action=report`` 只登记、未终止的命中。"""
 
@@ -298,11 +300,42 @@ def _push_script_failed(
         log.error('推送脚本失败通知失败', exc_info=True)
 
 
+_ANSI_ESCAPE_PATTERN = re.compile(
+    r'\x1b\[[0-9;?]*[ -/]*[@-~]'
+    r'|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)'
+    r'|\x1b[@-Z\\-_]'
+)
+
+
+def _strip_ansi(text: str) -> str:
+    """去掉 ANSI 转义序列。
+
+    脚本（尤其按库自动配色的）会往 stdout 写 ESC 序列，
+    原样落盘会让日志文件出现不可见字符、也会干扰日志规则的正则匹配。
+    控制台仍然打印原文以保留颜色。
+    """
+    if '\x1b' not in text:
+        return text
+    return _ANSI_ESCAPE_PATTERN.sub('', text)
+
+
+def _compile_done_patterns(patterns: list[str] | None) -> list[re.Pattern[str]]:
+    """编译完成标志正则，非法表达式跳过并记一条警告。"""
+    compiled: list[re.Pattern[str]] = []
+    for raw in patterns or []:
+        try:
+            compiled.append(re.compile(raw))
+        except re.error as e:
+            log.warning('完成标志正则无效，已忽略: %s (%s)', raw, e)
+    return compiled
+
+
 def _make_stdout_callback(
     display_name: str,
     log_notifier: LogNotifier | None = None,
     state: _RunMonitorState | None = None,
     rules: LogRuleMonitor | None = None,
+    done_patterns: list[str] | None = None,
 ) -> Callable[[str], None]:
     """创建 stdout 回调，为每行输出添加前缀。
 
@@ -311,20 +344,30 @@ def _make_stdout_callback(
         log_notifier: 可选的日志通知器，用于定时推送日志。
         state: 可选的运行监控状态，用于记录最后一次收到日志的时间戳与首条错误。
         rules: 可选的日志规则监控器，用于任务级错误与打转判定。
+        done_patterns: 可选的完成标志正则，命中即记录完成标记供监控循环判定。
     """
     prefix = f'{Style.DIM}[{display_name}]{Style.RESET_ALL}'
+    done_regexes = _compile_done_patterns(done_patterns)
 
     def _on_stdout(line: str) -> None:
+        text = _strip_ansi(line)
         print(f'{prefix} {line}', flush=True)
-        log.info('[脚本] %s', line)
+        log.info('[脚本] %s', text)
         if log_notifier is not None:
-            log_notifier.add(line)
+            log_notifier.add(text)
         if state is not None:
-            state.last_log_time = time.time()
-            if not state.first_error and _looks_like_error_line(line):
-                state.first_error = line.strip()[:300]
+            # 空行不算「有输出」，否则脚本狂打空行就能把静默超时拖死
+            if text.strip():
+                state.last_log_time = time.time()
+            if not state.first_error and _looks_like_error_line(text):
+                state.first_error = text.strip()[:300]
+            if not state.done_matched:
+                for regex in done_regexes:
+                    if regex.search(text):
+                        state.done_matched = text.strip()[:200]
+                        break
         if rules is not None:
-            rules.feed(line)
+            rules.feed(text)
 
     return _on_stdout
 
@@ -378,7 +421,9 @@ def _launch_script(
             args=args_list,
             target_process=target_process_infos,
             search_timeout=30,
-            stdout_callback=_make_stdout_callback(display_name, log_notifier, state, rules),
+            stdout_callback=_make_stdout_callback(
+                display_name, log_notifier, state, rules, script_config.done_patterns,
+            ),
         )
     except LauncherExitError as e:
         log.error('启动器异常退出: %s', e, exc_info=True)
@@ -570,7 +615,16 @@ def _monitor_script_done(
                 error_summary=state.first_error or '脚本运行超时',
             )
 
-        if is_done:
+        if is_done or state.done_matched:
+            end_reason = run_verdict.END_REASON_CHECK_DONE
+            if state.done_matched:
+                # 任务已跑完但进程不退（Maa 系工具常见），按完成标志收尾，别等静默超时
+                print_message(
+                    f'命中完成标志，判定任务完成 {script_config.script_display_name}：'
+                    f'{state.done_matched}',
+                    level='PASS',
+                )
+                end_reason = run_verdict.END_REASON_DONE_PATTERN
             if state.warnings:
                 print_message(
                     f'本轮共登记 {len(state.warnings)} 条任务级错误，未终止：'
@@ -579,7 +633,7 @@ def _monitor_script_done(
                 )
             return run_verdict.ScriptOutcome(
                 run_verdict.OK,
-                end_reason=run_verdict.END_REASON_CHECK_DONE,
+                end_reason=end_reason,
                 warnings=list(state.warnings),
             )
 
@@ -644,7 +698,14 @@ def _cleanup_processes(script_config: ScriptConfig, pm: ProcessManager, force_sc
         force_script: 是否忽略用户配置，强制终止当前被管理的脚本进程。
     """
     if force_script or script_config.kill_script_after_done:
-        print_message(f'尝试关闭脚本进程 {pm.main_name} (pid={pm.main_pid})')
+        # 进程可能已经退出，psutil 拿不到名字时回退到配置里的进程名，避免日志出现 None
+        process_name = (
+            pm.main_name
+            or script_config.script_process_display_name
+            or script_config.launch_program_name
+            or '脚本进程'
+        )
+        print_message(f'尝试关闭脚本进程 {process_name} (pid={pm.main_pid})')
         try:
             pm.kill()
         except Exception:
@@ -814,6 +875,7 @@ def _run_external_script_with_retries(
         if script_config.no_log_timeout_seconds > 0
         else 0
     )
+    retry_notes: list[str] = []
     for retry_count in range(max_retries + 1):
         if retry_count > 0:
             if log_notifier is not None:
@@ -833,6 +895,9 @@ def _run_external_script_with_retries(
         try:
             outcome = _run_script_once(script_config, log_notifier, deadline_at=deadline_at)
         except _NoLogTimeoutError:
+            retry_notes.append(
+                f'第 {retry_count + 1} 次未响应（{script_config.no_log_timeout_seconds} 秒无输出）'
+            )
             if retry_count < max_retries:
                 continue
             print_message(
@@ -845,8 +910,12 @@ def _run_external_script_with_retries(
                 end_reason=run_verdict.END_REASON_NO_LOG,
                 error_summary=f'超过 {script_config.no_log_timeout_seconds} 秒无日志输出',
                 retry_round=retry_count,
+                warnings=retry_notes,
             )
         outcome.retry_round = retry_count
+        if retry_notes:
+            # 中途卡死重试过、最终跑完的，也要在报告里留痕，否则只看报告会以为一次跑完
+            outcome.warnings = [*retry_notes, *outcome.warnings]
         return outcome
 
 
@@ -1137,6 +1206,37 @@ def _guard_run_as_sid(run_config: RunConfig | None) -> int | None:
     return EXIT_CONFIG_ERROR
 
 
+_LEADING_TIMESTAMP_PATTERN = re.compile(r'^\s*(?:\[[^\]]*\]\s*)+')
+
+
+def _failure_fingerprint(verdict: str, end_reason: str, error_summary: str) -> tuple[str, str, str]:
+    """把一次失败归一化成可比较的指纹。
+
+    去掉行首时间戳、把所有数字抹成 #，这样「同一处失败」在不同轮次的
+    时间戳/计数差异不会影响判定。
+    """
+    text = _LEADING_TIMESTAMP_PATTERN.sub('', (error_summary or '').strip())
+    text = re.sub(r'\d+', '#', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return verdict, end_reason, text[:200]
+
+
+def _filter_repeated_failures(
+    candidates: list[ScriptConfig],
+    fingerprints: dict[int, list[tuple[str, str, str]]],
+) -> tuple[list[ScriptConfig], list[ScriptConfig]]:
+    """把「连续两轮同一错误」的脚本挑出来，返回 (可重跑, 被跳过)。"""
+    repeated: list[ScriptConfig] = []
+    runnable: list[ScriptConfig] = []
+    for script in candidates:
+        history = fingerprints.get(script.idx, [])
+        if len(history) >= 2 and history[-1] == history[-2]:
+            repeated.append(script)
+        else:
+            runnable.append(script)
+    return runnable, repeated
+
+
 def _retry_candidates(
     reporter: RunReporter,
     script_by_idx: dict[int, ScriptConfig],
@@ -1211,12 +1311,33 @@ def _retry_failed_scripts(
     delay = run_config.retry_delay_seconds
     deadline_reached = False
 
+    # 失败指纹历史：用于「同一错误连续出现就不再重跑」的短路判断
+    fingerprints: dict[int, list[tuple[str, str, str]]] = {}
+    for record in reporter.records:
+        if record.verdict == run_verdict.MISSING:
+            continue
+        fingerprints.setdefault(record.index, []).append(
+            _failure_fingerprint(record.verdict, record.end_reason, record.error_summary)
+        )
+
     for round_no in range(1, max_rounds + 1):
         if deadline_at is not None and time.time() >= deadline_at:
             deadline_reached = True
             break
         if not candidates:
             break
+
+        if run_config.retry_skip_same_error:
+            candidates, repeated = _filter_repeated_failures(candidates, fingerprints)
+            if repeated:
+                print_message(
+                    f'同一错误已连续出现，跳过重跑：'
+                    f'{"、".join(script.script_display_name for script in repeated)}'
+                    f'（如需强行重跑，把 config/run.yml 的 retry.skip_same_error 设为 false）',
+                    level='WARN',
+                )
+            if not candidates:
+                break
 
         names = '、'.join(script.script_display_name for script in candidates)
         print_message(f'第 {round_no}/{max_rounds} 轮重跑失败脚本：{names}', level='INFO')
@@ -1255,6 +1376,9 @@ def _retry_failed_scripts(
                 break
             outcome.retry_round = round_no
             reporter.script_retried(script_config.idx, outcome)
+            fingerprints.setdefault(script_config.idx, []).append(
+                _failure_fingerprint(outcome.verdict, outcome.end_reason, outcome.error_summary)
+            )
             if not run_verdict.is_ok(outcome.verdict):
                 _push_script_failed(
                     ctx, chain_name, script_config, outcome,

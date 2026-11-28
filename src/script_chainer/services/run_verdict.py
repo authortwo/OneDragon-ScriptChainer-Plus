@@ -24,6 +24,8 @@ LABELS: dict[str, str] = {
 }
 
 END_REASON_CHECK_DONE = 'check_done'
+END_REASON_DONE_PATTERN = 'done_pattern'
+"""脚本输出命中「完成标志」而结束，区别于进程被关闭（check_done）。"""
 END_REASON_TIMEOUT = 'timeout'
 END_REASON_NO_LOG = 'no_log'
 END_REASON_DEADLINE = 'deadline'

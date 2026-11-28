@@ -54,6 +54,12 @@ class ScriptRecord:
     error_summary: str
     retry_round: int
     warnings: list[str] = field(default_factory=list)
+    attempts: int = 1
+    """该脚本实际运行次数（首跑 1 次 + 重跑轮数）。"""
+    wall_sec: float = 0.0
+    """首次开始到最终结束的墙钟耗时；与 duration_sec（最近一次尝试）区分。"""
+    started_ts: float = field(default=0.0, repr=False, compare=False)
+    """首次开始时间戳，仅内部用于累计 wall_sec，不参与序列化。"""
 
     def to_dict(self) -> dict:
         return {
@@ -68,6 +74,8 @@ class ScriptRecord:
             'error_summary': self.error_summary,
             'retry_round': self.retry_round,
             'warnings': self.warnings,
+            'attempts': self.attempts,
+            'wall_sec': self.wall_sec,
         }
 
 
@@ -161,6 +169,9 @@ class RunReporter:
             error_summary=outcome.error_summary,
             retry_round=outcome.retry_round,
             warnings=list(outcome.warnings),
+            attempts=1,
+            wall_sec=round(max(0.0, now_ts - pending.started_ts), 1),
+            started_ts=pending.started_ts,
         )
         self.records.append(record)
         self._emit({'event': 'script_end', 'chain': self.chain_name, **record.to_dict()})
@@ -199,18 +210,26 @@ class RunReporter:
         started_at = target.started_at if target is not None else (
             pending.started_at if pending is not None else _now_text()
         )
+        first_started_ts = target.started_ts if target is not None else (
+            pending.started_ts if pending is not None else now_ts
+        )
+        # duration_sec 只算本轮尝试；wall_sec 从首跑开始累计，避免「跨 36 分钟却写 243 秒」
+        attempt_sec = round(max(0.0, now_ts - pending.started_ts), 1) if pending is not None else 0.0
         record = ScriptRecord(
             index=index,
             display_name=target.display_name if target is not None else (pending.display_name if pending else ''),
             script_path=target.script_path if target is not None else (pending.script_path if pending else ''),
             started_at=started_at,
             ended_at=_now_text(),
-            duration_sec=target.duration_sec if target is not None else 0.0,
+            duration_sec=attempt_sec,
             verdict=outcome.verdict,
             end_reason=outcome.end_reason,
             error_summary=outcome.error_summary,
             retry_round=outcome.retry_round,
             warnings=list(outcome.warnings),
+            attempts=(target.attempts if target is not None else 0) + 1,
+            wall_sec=round(max(0.0, now_ts - first_started_ts), 1),
+            started_ts=first_started_ts,
         )
         if target is not None:
             self.records[self.records.index(target)] = record
@@ -371,12 +390,16 @@ def build_chain_text(report: dict) -> str:
         if record.get('end_reason'):
             detail += f'({record["end_reason"]})'
         detail += f' {record.get("duration_sec", 0)}s'
+        attempts = record.get('attempts') or 1
+        if attempts > 1:
+            wall = record.get('wall_sec') or 0
+            detail += f'（共 {attempts} 次，累计 {wall}s）'
         if record.get('retry_round'):
             detail += f' 第{record["retry_round"]}轮重跑'
         if not run_verdict.is_ok(verdict) and record.get('error_summary'):
             detail += f'：{record["error_summary"]}'
         elif record.get('warnings'):
-            detail += f'；登记 {len(record["warnings"])} 条任务级错误（未终止）'
+            detail += f'；登记 {len(record["warnings"])} 条提示（未终止）'
         lines.append(detail)
 
     if report.get('deadline_hit'):

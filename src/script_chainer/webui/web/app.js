@@ -51,6 +51,7 @@ const SCRIPT_DEFAULTS = {
   display_name: '', game_label: '', script_type: 'external', script_path: '',
   computer_operation: '', script_process_name: [], game_process_name: '',
   launcher_mode: false, run_timeout_seconds: 3600, check_done: 'game_or_script_closed',
+  done_patterns: [],
   kill_script_after_done: true, kill_game_after_done: true, kill_process_tree: true,
   script_arguments: '', notify_start: true, notify_done: true, notify_log_interval: 0,
   enabled: true, attach_direction: '', no_log_timeout_seconds: 300, no_log_max_retries: 3,
@@ -652,6 +653,9 @@ function ChainsPage({ data, refresh, notify }) {
                                   <span title="脚本跑满该时长后强制结束">超时 ${formatSpan(script.run_timeout_seconds)}</span>
                                   <span title="超过该时长没有新日志视为卡死">无日志 ${formatSpan(script.no_log_timeout_seconds)}</span>
                                   <span title="疑似卡死后自动重启脚本的次数">卡死重试 ${Number(script.no_log_max_retries) || 0} 次</span>
+                                  ${(script.done_patterns || []).length
+                                    ? html`<span title=${`命中任一完成标志即判定完成，不必等进程退出：\n${script.done_patterns.join('\n')}`}>完成标志 ${script.done_patterns.length} 条</span>`
+                                    : null}
                                 </div>
                               </div>
                               <div class="script-actions" onClick=${(e) => e.stopPropagation()}>
@@ -862,6 +866,20 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
               <option value="">请选择</option>
               ${options.check_done.map((item) => html`<option value=${item.value} key=${item.value}>${item.label}</option>`)}
             </select>
+          <//>
+          <${Field}
+            label="完成标志"
+            hint="每行一条正则，命中即判定任务完成；用于「跑完但进程不退出」的脚本，留空则只靠进程判据"
+          >
+            <textarea
+              class="input mono"
+              rows="3"
+              placeholder="所有任务都已完成"
+              value=${(script.done_patterns || []).join('\n')}
+              onInput=${(e) => onChange({
+                done_patterns: e.target.value.split('\n').map((item) => item.trim()).filter(Boolean),
+              })}
+            ></textarea>
           <//>
 
           <div class="rule-box">
@@ -1223,6 +1241,7 @@ function PolicyPage({ data, refresh, notify }) {
             only_failed: form.retry.only_failed,
             skip_on_config_error: form.retry.skip_on_config_error,
             skip_on_crash: form.retry.skip_on_crash,
+            skip_same_error: form.retry.skip_same_error !== false,
           },
         }),
       });
@@ -1307,6 +1326,12 @@ function PolicyPage({ data, refresh, notify }) {
           <${ToggleRow} title="只重跑失败脚本" on=${form.retry.only_failed} onChange=${(value) => patchRetry('only_failed', value)} />
           <${ToggleRow} title="配置错误不重试" on=${form.retry.skip_on_config_error} onChange=${(value) => patchRetry('skip_on_config_error', value)} />
           <${ToggleRow} title="环境崩溃不重试" on=${form.retry.skip_on_crash} onChange=${(value) => patchRetry('skip_on_crash', value)} />
+          <${ToggleRow}
+            title="同一错误不重复重跑"
+            desc="连续两轮失败原因相同时停止后续重跑，避免确定性错误反复耗时间"
+            on=${form.retry.skip_same_error !== false}
+            onChange=${(value) => patchRetry('skip_same_error', value)}
+          />
         </div>
       <//>
 
@@ -1345,6 +1370,16 @@ const VERDICT_LABEL = {
   config_error: '配置错误',
   env_error: '环境异常',
   missing: '未找到',
+};
+
+const END_REASON_LABEL = {
+  check_done: '进程关闭',
+  done_pattern: '命中完成标志',
+  no_log: '无日志超时',
+  timeout: '运行超时',
+  deadline: '到达截止时间',
+  crash: '崩溃',
+  cancelled: '被中断',
 };
 
 const VERDICT_BADGE = {
@@ -1466,7 +1501,7 @@ function ReportPage({ data, refresh, notify }) {
         <div class="script-index">${item.index + 1}</div>
         <div class="grow" style=${{ minWidth: 0 }}>
           <div style=${{ fontSize: '12.5px' }}>${item.display_name || item.script_path || '(未命名)'}</div>
-          <div class="small muted">${item.end_reason || ''} ${item.error || ''}</div>
+          <div class="small muted">${END_REASON_LABEL[item.end_reason] || item.end_reason || ''} ${item.error || ''}</div>
         </div>
         <span class=${'badge ' + (VERDICT_BADGE[item.verdict] || 'badge-fail')}>${VERDICT_LABEL[item.verdict] || item.verdict}</span>
       </div>`)}

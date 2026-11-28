@@ -134,10 +134,20 @@ loop:                         # 段内原地轮转（可选）
   same_state_repeats: 90
 no_log_timeout_seconds: 300   # 无日志超时（不允许关闭，0 回落 300）
 no_log_max_retries: 3         # 无日志超时后的重试次数
+done_patterns:                # 完成标志（可选，正则，逐行匹配脚本输出）
+  - 所有任务都已完成           # 命中即判定完成，不必等进程退出
 ```
 
 `action: report` 时命中只登记、脚本继续跑，登记项写进运行报告；`stop_task` 才会终止脚本。
 打转（stall / loop）命中后同样先等宽限期，仍未恢复才终止。整链结束后按 `retry` 配置只重跑失败的脚本。
+
+`done_patterns` 专治「任务跑完但进程不退」：Maa 系工具跑完会停在 GUI，
+只靠 `check_done`（进程/游戏关闭）会先撞上 300 秒无日志超时，被判成未响应再白跑一遍。
+填一条 `所有任务都已完成` 之类的收尾日志，命中后即判 `ok`，`end_reason` 记为 `done_pattern`。
+界面上在脚本「运行」页的「完成标志」里填，每行一条。
+
+`retry` 还支持 `skip_same_error`（默认 `true`）：连续两轮失败原因相同就不再重跑，
+避免「已达最大重试次数」这类确定性错误每轮白烧 4~5 分钟。可在「运行策略」页关掉。
 
 规则也可以不碰 YAML：脚本「高级」页有「规则来源」下拉，选一套规则集一键填入，再按需改阈值或动作。
 
@@ -167,6 +177,10 @@ games: ['YuanShen.exe']   # 原神；崩坏3 用 BH3.exe，绝区零用 ZenlessZ
 ```
 
 `verdict` 取值：`ok` / `fail` / `config_error` / `env_error` / `missing`。
+`end_reason` 常见值：`check_done`（进程或游戏关闭）、`done_pattern`（命中完成标志）、
+`no_log`（无日志超时）、`timeout`（运行超时）、`deadline`（到达全局截止时间）。
+脚本记录另带 `attempts`（实际运行次数）与 `wall_sec`（首次开始到最终结束的累计耗时），
+`duration_sec` 只表示最近一次尝试的耗时。
 
 ## ⌨️ 命令行参数
 

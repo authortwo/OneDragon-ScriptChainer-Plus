@@ -214,6 +214,18 @@ class RunConfig(YamlConfig):
         return raw.get('skip_on_crash', True) is not False
 
     @property
+    def retry_skip_same_error(self) -> bool:
+        """同一错误连续出现时是否停止后续重跑。
+
+        确定性失败（如「已达最大重试次数」）重跑不会自愈，默认只给一次重试机会，
+        避免每轮 4~5 分钟地重复同一个错误。
+        """
+        raw = self.get('retry', None)
+        if not isinstance(raw, dict):
+            return True
+        return raw.get('skip_same_error', True) is not False
+
+    @property
     def autostart_enabled(self) -> bool:
         """是否随系统登录自动启动常驻调度。"""
         return self.get('autostart_enabled', False) is True
@@ -329,7 +341,8 @@ class RunConfig(YamlConfig):
             else:
                 issues.extend(_check_int(retry, ('max_rounds', 'delay_seconds'), 'retry.'))
                 issues.extend(_check_bool(
-                    retry, ('only_failed', 'skip_on_config_error', 'skip_on_crash'), 'retry.',
+                    retry, ('only_failed', 'skip_on_config_error', 'skip_on_crash', 'skip_same_error'),
+                    'retry.',
                 ))
 
         return issues
