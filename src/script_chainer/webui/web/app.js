@@ -331,6 +331,9 @@ function ChainsPage({ data, refresh, notify }) {
   const [busy, setBusy] = useState(false);
   const [newName, setNewName] = useState('');
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameValue, setRenameValue] = useState('');
+  const [renameBusy, setRenameBusy] = useState(false);
 
   useEffect(() => {
     if (data.chains.length === 0) {
@@ -346,6 +349,7 @@ function ChainsPage({ data, refresh, notify }) {
 
   useEffect(() => {
     setConfirmingDelete(false);
+    setRenaming(false);
     setEditing(null);
     if (!selected) return;
     let cancelled = false;
@@ -440,6 +444,31 @@ function ChainsPage({ data, refresh, notify }) {
       notify(e.message, true);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const renameChain = async () => {
+    const next = renameValue.trim();
+    if (!next) { notify('脚本链名称不能为空', true); return; }
+    if (!selected || next === selected) { setRenaming(false); return; }
+    setRenameBusy(true);
+    try {
+      const payload = await api(`/api/chains/${encodeURIComponent(selected)}/rename`, {
+        method: 'POST',
+        body: JSON.stringify({ name: next }),
+      });
+      await refresh();
+      setChain(payload);
+      setScripts(payload.scripts.map((item) => ({ ...item })));
+      setEditing(null);
+      setSelected(next);
+      setRenaming(false);
+      const refs = payload.updated_references || 0;
+      notify(`已改名为 ${next}${refs ? `，同步更新 ${refs} 处周计划引用` : ''}`);
+    } catch (e) {
+      notify(e.message, true);
+    } finally {
+      setRenameBusy(false);
     }
   };
 
@@ -569,11 +598,26 @@ function ChainsPage({ data, refresh, notify }) {
           : html`
             <div class="detail-head">
               <div class="grow" style=${{ minWidth: 0 }}>
-                <div class="detail-title">${chain.name}</div>
+                ${renaming
+                  ? html`<div class="row" style=${{ gap: '6px' }}>
+                      <input
+                        class="input"
+                        value=${renameValue}
+                        onInput=${(e) => setRenameValue(e.target.value)}
+                        onKeyDown=${(e) => {
+                          if (e.key === 'Enter') { e.preventDefault(); renameChain(); }
+                          if (e.key === 'Escape') { e.preventDefault(); setRenaming(false); }
+                        }}
+                      />
+                      <button class="btn btn-primary" onClick=${renameChain} disabled=${renameBusy}>确定</button>
+                      <button class="btn" onClick=${() => setRenaming(false)} disabled=${renameBusy}>取消</button>
+                    </div>`
+                  : html`<div class="detail-title">${chain.name}</div>`}
                 <div class="detail-meta">${scripts.length} 个脚本 · ${enabledCount} 个启用${dirty ? ' · 有未保存修改' : ''}</div>
               </div>
               <div class="detail-actions">
                 ${dirty ? html`<span class="tag tag-off">未保存</span>` : null}
+                <button class="icon-btn" title="重命名脚本链" onClick=${() => { setRenameValue(chain.name); setRenaming(true); }}><${Icon} name="pencil" /></button>
                 <button class="btn" onClick=${stop} title="结束由控制台启动的运行实例"><${Icon} name="square" />停止</button>
                 <button class="btn" onClick=${() => run(null)}><${Icon} name="play" />运行</button>
                 <button class="btn btn-primary" onClick=${save} disabled=${busy || !dirty}><${Icon} name="save" />保存</button>

@@ -98,6 +98,12 @@ class CopyChainRequest(BaseModel):
     name: str | None = None
 
 
+class RenameChainRequest(BaseModel):
+    """重命名脚本链请求。"""
+
+    name: str
+
+
 class LaunchRequest(BaseModel):
     """运行脚本链请求。"""
 
@@ -841,6 +847,53 @@ def create_app() -> FastAPI:
         config.init_idx()
         config.save()
         return _chain_payload(target)
+
+    @app.post('/api/chains/{name}/rename')
+    def rename_chain(name: str, body: RenameChainRequest) -> dict:
+        if not _chain_exists(name):
+            raise HTTPException(status_code=404, detail=f'脚本链 {name} 不存在')
+        new_name = (body.name or '').strip()
+        if _invalid_chain_name(new_name):
+            raise HTTPException(status_code=400, detail='脚本链名称不能为空或包含路径字符')
+        if new_name == name:
+            raise HTTPException(status_code=400, detail='新名称与原名称相同')
+        if _chain_exists(new_name):
+            raise HTTPException(status_code=409, detail=f'脚本链 {new_name} 已存在')
+
+        config = ScriptChainConfig(name)
+        old_path = Path(config.file_path)
+        new_path = old_path.with_name(f'{new_name}.yml')
+        # 再按文件存在性挡一次：名称比较若因编码差异失效，也绝不能覆盖已有链
+        if new_path.exists():
+            raise HTTPException(status_code=409, detail=f'脚本链 {new_name} 已存在')
+        try:
+            old_path.rename(new_path)
+        except OSError as e:
+            raise HTTPException(status_code=500, detail=f'重命名失败: {e}') from e
+
+        # 文件名即链名，改完还要同步周计划里的引用，否则计划会指向不存在的链
+        updated_refs = 0
+        try:
+            run_config = RunConfig()
+            next_schedule: dict[str, list[str]] = {}
+            for key, chains in run_config.schedule.items():
+                renamed = [new_name if item == name else item for item in chains]
+                if renamed != chains:
+                    updated_refs += 1
+                next_schedule[key] = renamed
+            if updated_refs:
+                run_config.update('schedule', next_schedule)
+        except Exception as e:
+            raise HTTPException(
+                status_code=500,
+                detail=f'链已改名为 {new_name}，但周计划引用同步失败: {e}；请手动修改 config/run.yml',
+            ) from e
+
+        return {
+            **_chain_payload(new_name),
+            'renamed_from': name,
+            'updated_references': updated_refs,
+        }
 
     @app.put('/api/chains/{name}')
     def save_chain(name: str, body: ChainPatch) -> dict:
