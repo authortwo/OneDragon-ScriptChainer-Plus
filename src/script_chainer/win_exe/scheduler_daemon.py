@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -18,7 +21,7 @@ from script_chainer.services.chain_schedule import (
 from script_chainer.services.run_reporter import build_plan_text
 from script_chainer.services.run_state import DailyRunState
 from script_chainer.services.single_instance import SingleInstanceLock
-from script_chainer.utils.runner_utils import build_runner_command
+from script_chainer.utils.runner_utils import build_gui_argv, build_runner_command
 
 EXIT_OK = 0
 EXIT_RUN_FAILED = 1
@@ -36,6 +39,12 @@ PLAN_REPORT_JSON = 'last-plan.json'
 PLAN_REPORT_TEXT = 'last-plan.txt'
 """周计划汇总报告（文本），位于 `config/state` 下。"""
 
+DAEMON_LOG_NAME = 'scheduler_daemon.log'
+"""常驻调度日志落盘文件，位于 `config/state` 下。常驻进程没有控制台，必须落盘。"""
+
+_DAEMON_LOG_MAX_BYTES = 512 * 1024
+"""单个日志文件超过该大小时轮转为 `.log.1`，避免长期运行撑爆磁盘。"""
+
 
 def _state_dir() -> Path:
     return Path(os_utils.get_path_under_work_dir('config', 'state'))
@@ -46,8 +55,17 @@ def _now() -> str:
 
 
 def log_line(message: str, level: str = 'INFO') -> None:
-    """输出带时间戳的调度日志。"""
-    print(f'{_now()} | {level:<5} | {message}', flush=True)
+    """输出带时间戳的调度日志，同时落盘到 config/state/scheduler_daemon.log。"""
+    line = f'{_now()} | {level:<5} | {message}'
+    print(line, flush=True)
+    try:
+        path = _state_dir() / DAEMON_LOG_NAME
+        if path.exists() and path.stat().st_size > _DAEMON_LOG_MAX_BYTES:
+            path.replace(path.with_name(path.name + '.1'))
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(line + '\n')
+    except OSError:
+        pass  # 日志写入失败不能影响调度主循环
 
 
 def _read_report(path: Path) -> dict | None:
@@ -56,6 +74,25 @@ def _read_report(path: Path) -> dict | None:
             return json.load(f)
     except (OSError, ValueError):
         return None
+
+
+def _config_signature(config: RunConfig) -> tuple[int, int, int]:
+    """run.yml 的指纹，用于常驻调度热加载运行策略。"""
+    try:
+        stat = Path(config.file_path).stat()
+    except (OSError, TypeError):
+        return (0, 0, 0)
+    return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def _policy_summary(run_config: RunConfig, window) -> str:
+    """一行概括当前生效的运行策略。"""
+    window_text = window.describe() if window is not None else '不限时间'
+    deadline_text = (f'{run_config.deadline_minutes}分钟'
+                     if run_config.deadline_minutes > 0 else '不限')
+    return (f'时间窗 {window_text}，轮询 {run_config.scheduler_poll_seconds}s，'
+            f'每日一次={run_config.once_per_day}，全局截止={deadline_text}，'
+            f'锁屏策略={run_config.on_locked}')
 
 
 def run_chain_process(
@@ -375,8 +412,65 @@ def _shutdown_if_configured(run_config: RunConfig) -> bool:
     return True
 
 
+def _start_tray(stop_event: threading.Event):
+    """在 daemon 进程内挂托盘图标；已有界面托盘时先让位，之后可自动接管。
+
+    Returns:
+        SystemTray 实例；创建失败时返回 None（托盘功能降级，不影响调度）。
+    """
+    try:
+        from script_chainer.services.daemon_control import stop_runner
+        from script_chainer.win_exe.tray_icon import (
+            SystemTray, gui_alive, signal_gui_exit, signal_gui_open, tray_icon_path,
+        )
+
+        def open_interface() -> None:
+            # 已存在界面进程时直接让它显示窗口，避免每次点击都新开一个进程。
+            if gui_alive() and signal_gui_open():
+                return
+            argv, work_dir = build_gui_argv()
+            flags = 0
+            if sys.platform == 'win32':
+                flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            try:
+                subprocess.Popen(argv, cwd=work_dir, creationflags=flags, close_fds=True)
+            except OSError as e:
+                log_line(f'打开界面失败: {e}', level='ERROR')
+
+        def exit_from_tray() -> None:
+            stop_runner()
+            signal_gui_exit()
+            log_line('托盘退出：常驻调度即将结束')
+            stop_event.set()
+
+        tray = SystemTray(
+            tray_icon_path(),
+            on_open=open_interface,
+            on_stop_daemon=lambda: (True, '常驻调度托盘没有此菜单'),
+            on_exit=exit_from_tray,
+            tooltip='一条龙 千机链 - 常驻调度',
+            show_stop=False,
+        )
+        tray.start()
+
+        def take_over_when_free() -> None:
+            # 界面进程先持有托盘时让位；对方退出后由 daemon 接管，避免出现无托盘空窗。
+            while not stop_event.is_set():
+                if tray.running or tray.start():
+                    return
+                stop_event.wait(2)
+
+        threading.Thread(target=take_over_when_free, name='tray-takeover', daemon=True).start()
+        return tray
+    except Exception as e:
+        log_line(f'托盘图标启动失败: {e}', level='WARN')
+        return None
+
+
 def run_daemon(wait: bool = False, fail_fast: bool = False) -> int:
     """常驻调度主循环：在时间窗内按周计划每天触发一次。
+
+    常驻进程自身持有托盘图标，即使从未打开界面也能通过托盘退出服务。
 
     Args:
         wait: 已有实例在运行时是否等待其退出后接管。
@@ -406,7 +500,10 @@ def run_daemon(wait: bool = False, fail_fast: bool = False) -> int:
         log_line(f'时间窗配置不合法: {e}', level='ERROR')
         return EXIT_CONFIG_ERROR
 
+    log_line(f'常驻调度进程启动 pid={os.getpid()}')
     lock = SingleInstanceLock()
+    if lock.is_stale():
+        log_line(f'发现僵尸锁（{lock.describe_holder()}），启动时将自动清理', level='WARN')
     lock_exit = _acquire_lock(lock, wait, fail_fast, '调度实例')
     if lock_exit is not None:
         return lock_exit
@@ -414,16 +511,42 @@ def run_daemon(wait: bool = False, fail_fast: bool = False) -> int:
     state = DailyRunState()
     poll_seconds = run_config.scheduler_poll_seconds
     window_text = window.describe() if window is not None else '不限时间'
+    last_signature = _config_signature(run_config)
+    stop_event = threading.Event()
+    tray = _start_tray(stop_event)
 
-    deadline_text = (f'{run_config.deadline_minutes}分钟'
-                     if run_config.deadline_minutes > 0 else '不限')
-    log_line(f'常驻调度已启动：时间窗 {window_text}，轮询 {poll_seconds}s，'
-             f'每日一次={run_config.once_per_day}，全局截止={deadline_text}，'
-             f'锁屏策略={run_config.on_locked}')
+    log_line(f'常驻调度已启动：{_policy_summary(run_config, window)}')
 
     last_note = ''
     try:
         while True:
+            if stop_event.is_set():
+                log_line('收到托盘退出指令，常驻调度结束')
+                return EXIT_OK
+            # 运行策略在页面保存后立即生效，不必重启常驻调度进程。
+            signature = _config_signature(run_config)
+            if signature != last_signature:
+                last_signature = signature
+                refreshed = RunConfig()
+                issues = refreshed.validate()
+                if issues:
+                    for issue in issues:
+                        log_line(issue, level='ERROR')
+                else:
+                    if not refreshed.scheduler_enabled:
+                        log_line('运行策略已关闭常驻调度，调度进程退出')
+                        return EXIT_OK
+                    run_config = refreshed
+                    try:
+                        window = refreshed.run_window
+                    except ValueError as e:
+                        log_line(f'时间窗配置不合法: {e}', level='ERROR')
+                        window = None
+                    poll_seconds = refreshed.scheduler_poll_seconds
+                    window_text = window.describe() if window is not None else '不限时间'
+                    log_line(f'运行策略已热更新：{_policy_summary(run_config, window)}')
+                    last_note = ''
+
             now = datetime.datetime.now()
             today = now.date()
 
@@ -432,7 +555,7 @@ def run_daemon(wait: bool = False, fail_fast: bool = False) -> int:
                 if note != last_note:
                     log_line(note)
                     last_note = note
-                _sleep(poll_seconds)
+                _sleep(poll_seconds, stop_event)
                 continue
 
             should_start, reason = state.should_start(today, run_config.once_per_day)
@@ -441,7 +564,7 @@ def run_daemon(wait: bool = False, fail_fast: bool = False) -> int:
                 if note != last_note:
                     log_line(note)
                     last_note = note
-                _sleep(poll_seconds)
+                _sleep(poll_seconds, stop_event)
                 continue
 
             chains = resolve_chains_for_date(run_config, today)
@@ -451,7 +574,7 @@ def run_daemon(wait: bool = False, fail_fast: bool = False) -> int:
                 if note != last_note:
                     log_line(note, level='ERROR')
                     last_note = note
-                _sleep(poll_seconds)
+                _sleep(poll_seconds, stop_event)
                 continue
 
             log_line(f'{today.isoformat()} {reason}，开始执行')
@@ -476,16 +599,23 @@ def run_daemon(wait: bool = False, fail_fast: bool = False) -> int:
             if window is not None and not window.contains(datetime.datetime.now()):
                 log_line(f'时间窗 {window_text} 已结束，本轮结束')
 
-            _sleep(poll_seconds)
+            _sleep(poll_seconds, stop_event)
     except KeyboardInterrupt:
         log_line('收到中断信号，常驻调度退出')
         return EXIT_OK
     finally:
-        lock.release()
+        log_line(f'常驻调度进程退出 pid={os.getpid()}')
+        try:
+            if tray is not None:
+                tray.stop()
+        finally:
+            lock.release()
 
 
-def _sleep(seconds: int) -> None:
-    """可被 Ctrl+C 打断的休眠。"""
+def _sleep(seconds: int, stop_event: threading.Event | None = None) -> None:
+    """可被 Ctrl+C 或托盘退出指令打断的休眠。"""
     deadline = time.time() + max(1, seconds)
     while time.time() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            return
         time.sleep(min(1.0, max(0.05, deadline - time.time())))

@@ -47,3 +47,15 @@ def build_runner_command(
             *common_args,
         ]
         return command, launcher_work_dir
+
+
+def build_gui_argv() -> tuple[list[str], str | None]:
+    """构造打开界面的启动命令（无参数即进入 GUI 模式）。
+
+    Returns:
+        启动命令及其工作目录；托盘的「打开界面」菜单项用它拉起界面进程。
+    """
+    if getattr(sys, 'frozen', False):
+        return [sys.executable], os.path.dirname(sys.executable) or None
+    work_dir = get_path_under_work_dir("src")
+    return [sys.executable, '-m', 'script_chainer.win_exe.launcher'], work_dir

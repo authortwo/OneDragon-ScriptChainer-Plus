@@ -49,9 +49,10 @@ def run_webui(browser: bool = False, debug: bool = False) -> int:
         debug: 打开 pywebview 调试。
     """
     from script_chainer.webui.server import create_app
+    from script_chainer.win_exe.titlebar import apply_titlebar_theme
 
     port = _find_free_port()
-    server = _ServerThread(create_app(), port)
+    server = _ServerThread(create_app(on_theme_change=apply_titlebar_theme), port)
     server.start()
 
     for _ in range(200):
@@ -64,35 +65,165 @@ def run_webui(browser: bool = False, debug: bool = False) -> int:
         return 1
 
     url = f'http://127.0.0.1:{port}/'
+
+    # 窗口关掉后界面进程继续驻留，托盘图标负责重新打开界面与退出后台服务。
+    from script_chainer.services.daemon_control import stop_daemon, stop_runner
+    from script_chainer.win_exe.tray_icon import (
+        SystemTray,
+        close_event_handle,
+        create_gui_alive_event,
+        create_gui_exit_event,
+        create_gui_open_event,
+        reset_gui_exit_event,
+        reset_gui_open_event,
+        signal_gui_exit,
+        tray_icon_path,
+        wait_gui_exit,
+        wait_gui_open,
+    )
+
+    exit_event = threading.Event()
+    window = None
+    window_lock = threading.Lock()
+    destroy_lock = threading.Lock()
+    window_destroyed = threading.Event()
+
+    def show_window() -> bool:
+        """复用已有原生窗口显示界面；没有窗口时返回 False。"""
+        with window_lock:
+            target = window
+        if target is None or exit_event.is_set():
+            return False
+        try:
+            target.restore()
+            target.show()
+            return True
+        except Exception as e:
+            print(f'重新打开界面失败：{e}', file=sys.stderr)
+            return False
+
+    def open_interface() -> None:
+        # 优先重新显示软件窗口；只有浏览器兜底模式才打开系统浏览器。
+        if show_window():
+            return
+        webbrowser.open(url)
+
+    def destroy_window() -> None:
+        """真正关闭窗口，让 webview 消息循环退出；重复调用安全。"""
+        with window_lock:
+            target = window
+        if target is None or window_destroyed.is_set():
+            return
+        with destroy_lock:
+            if window_destroyed.is_set():
+                return
+            window_destroyed.set()
+        try:
+            target.destroy()
+        except Exception as e:
+            print(f'关闭界面窗口失败：{e}', file=sys.stderr)
+
+    def stop_scheduler() -> None:
+        _, message = stop_daemon()
+        print(message)
+
+    def exit_from_tray() -> None:
+        stop_runner()
+        _, message = stop_daemon()
+        print(message)
+        signal_gui_exit()  # 同步关闭由 daemon 托盘拉起的其他界面进程
+        exit_event.set()
+        destroy_window()
+
+    tray = SystemTray(
+        tray_icon_path(),
+        on_open=open_interface,
+        on_stop_daemon=stop_scheduler,
+        on_exit=exit_from_tray,
+    )
+
+    # 开机自启的 daemon 可能先持有托盘；让位后在其退出时自动接管，避免关窗后无托盘。
+    def ensure_tray() -> None:
+        while not exit_event.is_set():
+            if tray.running or tray.start():
+                return
+            exit_event.wait(2)
+
+    threading.Thread(target=ensure_tray, name='tray-takeover', daemon=True).start()
+
+    # daemon 托盘点「退出」时，界面进程一并结束。
+    gui_exit_event = create_gui_exit_event()
+    reset_gui_exit_event(gui_exit_event)
+    gui_open_event = create_gui_open_event()
+    reset_gui_open_event(gui_open_event)
+    gui_alive_event = create_gui_alive_event()  # 句柄保持到进程退出，供 daemon 判断
+
+    def watch_gui_exit() -> None:
+        while not exit_event.is_set():
+            if wait_gui_exit(gui_exit_event, 1000):
+                exit_event.set()
+                destroy_window()
+                return
+
+    def watch_gui_open() -> None:
+        while not exit_event.is_set():
+            if wait_gui_open(gui_open_event, 500):
+                reset_gui_open_event(gui_open_event)
+                if not show_window():
+                    webbrowser.open(url)
+
+    threading.Thread(target=watch_gui_exit, name='gui-exit-watch', daemon=True).start()
+    threading.Thread(target=watch_gui_open, name='gui-open-watch', daemon=True).start()
+
     try:
         if not browser:
             import webview
 
-            webview.create_window(
+            window = webview.create_window(
                 'OneDragon ScriptChainer Plus',
                 url,
                 width=1500,
                 height=940,
                 min_size=(1180, 760),
             )
+
+            def close_to_tray() -> bool:
+                # 点窗口 X 只隐藏到托盘；真正退出时由 destroy_window 放行关闭。
+                if exit_event.is_set():
+                    return True
+                window.hide()
+                return False
+
+            try:
+                window.events.closing += close_to_tray
+            except Exception as e:
+                print(f'注册关闭到托盘失败：{e}', file=sys.stderr)
             icon_path = Path(__file__).parent / 'web' / 'app_icon.ico'
-            webview.start(debug=debug, icon=str(icon_path) if icon_path.exists() else None)
+            if exit_event.is_set():
+                destroy_window()
+            else:
+                webview.start(
+                    debug=debug, icon=str(icon_path) if icon_path.exists() else None,
+                )
         else:
             webbrowser.open(url)
-            while True:
-                time.sleep(1)
+            exit_event.wait()
     except KeyboardInterrupt:
         pass
     except Exception as e:
         print(f'窗口启动失败，改用系统浏览器：{e}', file=sys.stderr)
         webbrowser.open(url)
         try:
-            while True:
-                time.sleep(1)
+            exit_event.wait()
         except KeyboardInterrupt:
             pass
     finally:
+        destroy_window()
         server.stop()
+        tray.stop()
+        close_event_handle(gui_exit_event)
+        close_event_handle(gui_open_event)
+        close_event_handle(gui_alive_event)
     return 0
 
 

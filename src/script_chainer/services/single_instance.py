@@ -82,6 +82,10 @@ class SingleInstanceLock:
         started_at = data.get('started_at', '未知时间')
         return f'pid={pid}, started_at={started_at}'
 
+    def is_stale(self) -> bool:
+        """锁文件存在但持有者已退出（强杀、断电后残留），可被安全清理。"""
+        return self.path.exists() and not self._is_holder_alive()
+
     def _try_create(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:

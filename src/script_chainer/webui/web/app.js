@@ -371,7 +371,7 @@ function ChainsPage({ data, refresh, notify }) {
   }, [chain, scripts]);
 
   const save = async () => {
-    if (!selected) return;
+    if (!selected) return false;
     setBusy(true);
     try {
       const payload = await api(`/api/chains/${encodeURIComponent(selected)}`, {
@@ -382,11 +382,19 @@ function ChainsPage({ data, refresh, notify }) {
       setScripts(payload.scripts.map((item) => ({ ...item })));
       notify('脚本链已保存');
       refresh();
+      return true;
     } catch (e) {
       notify(e.message, true);
+      return false;
     } finally {
       setBusy(false);
     }
+  };
+
+  // 脚本抽屉点「完成」即把编辑结果写回脚本链；保存失败时留着抽屉方便重试。
+  const finishEditing = async () => {
+    if (dirty && !(await save())) return;
+    setEditing(null);
   };
 
   const run = async (debugIndex) => {
@@ -756,7 +764,7 @@ function ChainsPage({ data, refresh, notify }) {
       total=${scripts.length}
       options=${data.options}
       onChange=${(patch) => updateScript(editing, patch)}
-      onClose=${() => setEditing(null)}
+      onClose=${finishEditing}
       onRun=${() => run(editing)}
       notify=${notify}
     />` : null}
@@ -1301,6 +1309,7 @@ function PolicyPage({ data, refresh, notify }) {
           shutdown_after_run: Number(form.shutdown_after_run),
           on_locked: form.on_locked,
           keep_awake: form.keep_awake,
+          elevate_scripts: form.elevate_scripts,
           run_as_sid: form.run_as_sid,
           run_as_sid_action: form.run_as_sid_action,
           autostart_enabled: form.autostart_enabled,
@@ -1374,6 +1383,7 @@ function PolicyPage({ data, refresh, notify }) {
       <${Card} title="每日行为" icon="activity" sub="一天内的执行与电源行为">
         <${ToggleRow} title="每日只运行一次" desc="关闭后窗口内会反复执行" on=${form.once_per_day} onChange=${(value) => patch('once_per_day', value)} />
         <${ToggleRow} title="运行期保持唤醒" desc="阻止系统睡眠与熄屏，结束后自动恢复" on=${form.keep_awake} onChange=${(value) => patch('keep_awake', value)} />
+        <${ToggleRow} title="脚本链申请管理员权限" desc="默认关闭即可无人值守；仅当游戏被手动设为管理员运行时才需要开启（会弹 UAC）" on=${form.elevate_scripts} onChange=${(value) => patch('elevate_scripts', value)} />
         <${ToggleRow} title="启用内置常驻调度" on=${form.scheduler_enabled} onChange=${(value) => patch('scheduler_enabled', value)} />
         <${ToggleRow} title="随系统登录自启" desc="写入当前用户注册表 Run 项" on=${form.autostart_enabled} onChange=${(value) => patch('autostart_enabled', value)} />
         <div class="mt">
@@ -2721,6 +2731,15 @@ function App() {
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
 
+  // 原生窗口标题栏由系统绘制，需通知后端用 DWM 同步深浅色。
+  const syncNativeTheme = useCallback((next) => {
+    api('/api/theme', { method: 'POST', body: JSON.stringify({ theme: next }) }).catch(() => {});
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', next === 'dark' ? '#0a0c11' : '#eef2f9');
+  }, []);
+
+  useEffect(() => { syncNativeTheme(initialTheme); }, [syncNativeTheme]);
+
   useEffect(() => {
     try { localStorage.setItem(PAGE_KEY, page); } catch (e) { /* 忽略存储失败 */ }
     if (window.location.hash !== '#' + page) {
@@ -2738,13 +2757,12 @@ function App() {
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setTheme((current) => {
-      const next = current === 'dark' ? 'light' : 'dark';
-      document.documentElement.dataset.theme = next;
-      try { localStorage.setItem(THEME_KEY, next); } catch (e) { /* 忽略存储失败 */ }
-      return next;
-    });
-  }, []);
+    const next = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem(THEME_KEY, next); } catch (e) { /* 忽略存储失败 */ }
+    syncNativeTheme(next);
+  }, [theme, syncNativeTheme]);
 
   const notify = useCallback((message, isError = false) => {
     setToast({ message, isError });

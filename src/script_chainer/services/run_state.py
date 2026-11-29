@@ -12,6 +12,7 @@ from one_dragon.utils import os_utils
 STATUS_NOT_STARTED = 'not_started'
 STATUS_RUNNING = 'running'
 STATUS_COMPLETED = 'completed'
+STATUS_FAILED = 'failed'
 STATUS_INTERRUPTED = 'interrupted'
 STATUS_DEADLINE = 'deadline'
 STATUS_BLOCKED = 'blocked'
@@ -20,20 +21,28 @@ STATUS_LABELS: dict[str, str] = {
     STATUS_NOT_STARTED: '未开始',
     STATUS_RUNNING: '运行中',
     STATUS_COMPLETED: '已完成',
+    STATUS_FAILED: '有失败脚本',
     STATUS_INTERRUPTED: '已中断',
     STATUS_DEADLINE: '已到截止',
     STATUS_BLOCKED: '锁屏跳过',
 }
 
-_TERMINAL_STATUSES = frozenset({STATUS_COMPLETED, STATUS_DEADLINE, STATUS_BLOCKED})
-"""当日不再重跑的状态（once_per_day 生效时）。"""
+_TERMINAL_STATUSES = frozenset({
+    STATUS_COMPLETED, STATUS_FAILED, STATUS_DEADLINE, STATUS_BLOCKED,
+})
+"""当日不再重跑的状态（once_per_day 生效时）。
+
+脚本失败属于已执行完的一轮，重试由脚本级 retry 负责；调度层再按「中断补跑」
+反复拉起整条链，会在没有时间窗时每轮轮询都启动一次。
+"""
 
 _STATUS_BY_EXIT_CODE: dict[int, str] = {
     0: STATUS_COMPLETED,
+    1: STATUS_FAILED,
     3: STATUS_DEADLINE,
     4: STATUS_BLOCKED,
 }
-"""退出码到当日状态的映射：0 成功、3 到达截止、4 锁屏阻断，其余视为中断可补跑。"""
+"""退出码到当日状态的映射：0 成功、1 有脚本失败、3 到达截止、4 锁屏阻断，其余视为中断可补跑。"""
 
 
 def status_from_exit_code(exit_code: int) -> str:
@@ -121,7 +130,7 @@ class DailyRunState:
         exit_code: int,
         started_at: str | None = None,
     ) -> None:
-        """记录运行结束：0 已完成、3 已到截止、4 锁屏跳过，其余记为已中断（允许补跑）。"""
+        """记录运行结束：0 已完成、1 有失败脚本、3 已到截止、4 锁屏跳过，其余记为已中断（允许补跑）。"""
         self._write({
             'date': date.isoformat(),
             'status': status_from_exit_code(exit_code),

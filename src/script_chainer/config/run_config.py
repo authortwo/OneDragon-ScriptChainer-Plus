@@ -101,6 +101,16 @@ class RunConfig(YamlConfig):
         return self.get('keep_awake', True) is not False
 
     @property
+    def elevate_scripts(self) -> bool:
+        """脚本链子进程是否请求管理员权限。
+
+        默认关闭：常驻调度与脚本链都在当前用户权限下运行，开机自启全程无 UAC 弹窗。
+        仅当游戏或 BetterGI 被手动设置为「以管理员身份运行」时，
+        标准权限进程无法向高完整性窗口发送键鼠，此时才需要打开此开关。
+        """
+        return self.get('elevate_scripts', False) is True
+
+    @property
     def run_as_sid(self) -> str:
         """期望的运行账户 SID，空字符串表示不校验。"""
         value = self.get('run_as_sid', '')

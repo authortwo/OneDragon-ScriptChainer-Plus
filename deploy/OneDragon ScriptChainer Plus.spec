@@ -32,6 +32,13 @@ a = Analysis(
         # 用户 Python 脚本可能用到的电脑操作能力，运行器里没有静态引用，需显式收集
         'pynput',
         'win32clipboard',
+        # 系统托盘图标使用 pywin32 的窗口/消息 API
+        'win32gui',
+        'win32api',
+        'win32con',
+        'pythoncom',
+        # 原生标题栏跟随应用内深浅主题
+        'script_chainer.win_exe.titlebar',
         'one_dragon.base.controller.pc_clipboard',
         'one_dragon.base.controller.pc_button.pc_button_listener',
     ],

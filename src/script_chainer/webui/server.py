@@ -72,6 +72,7 @@ RUN_CONFIG_BOOL_KEYS = (
     'keep_awake',
     'scheduler_enabled',
     'autostart_enabled',
+    'elevate_scripts',
 )
 RUN_CONFIG_INT_KEYS = (
     'deadline_minutes',
@@ -104,6 +105,12 @@ class RenameChainRequest(BaseModel):
     name: str
 
 
+class ThemeRequest(BaseModel):
+    """界面主题变更请求，用于同步原生窗口标题栏。"""
+
+    theme: str
+
+
 class LaunchRequest(BaseModel):
     """运行脚本链请求。"""
 
@@ -121,6 +128,7 @@ class RunConfigPatch(BaseModel):
     shutdown_after_run: int | None = None
     on_locked: str | None = None
     keep_awake: bool | None = None
+    elevate_scripts: bool | None = None
     run_as_sid: str | None = None
     run_as_sid_action: str | None = None
     autostart_enabled: bool | None = None
@@ -264,6 +272,7 @@ def run_config_payload() -> dict:
         'shutdown_after_run': config.shutdown_after_run,
         'on_locked': config.on_locked,
         'keep_awake': config.keep_awake,
+        'elevate_scripts': config.elevate_scripts,
         'run_as_sid': config.run_as_sid,
         'run_as_sid_action': config.run_as_sid_action,
         'autostart_enabled': config.autostart_enabled,
@@ -773,9 +782,23 @@ def _apply_update(target_tag: str) -> dict:
     return {'applied': True, 'target': target_tag, 'message': '更新包已就绪，程序即将退出并替换文件'}
 
 
-def create_app() -> FastAPI:
-    """构造 FastAPI 应用。"""
+def create_app(on_theme_change=None) -> FastAPI:
+    """构造 FastAPI 应用。
+
+    Args:
+        on_theme_change: 主题切换回调，接收 'dark' / 'light'，用于同步原生标题栏。
+    """
     app = FastAPI(title='OneDragon ScriptChainer Plus', version=__version__, docs_url=None, redoc_url=None)
+
+    @app.post('/api/theme')
+    def set_theme(body: ThemeRequest) -> dict:
+        theme = 'light' if body.theme == 'light' else 'dark'
+        if on_theme_change is not None:
+            try:
+                on_theme_change(theme)
+            except Exception as e:
+                print(f'同步标题栏主题失败: {e}', file=sys.stderr)
+        return {'theme': theme}
 
     @app.get('/api/bootstrap')
     def bootstrap() -> dict:

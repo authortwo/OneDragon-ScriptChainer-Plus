@@ -203,7 +203,7 @@ class ScriptChainerLauncher(ExeLauncher):
         state_text = "开启" if enabled else "关闭"
         print(f"开机自启已{state_text}（config/run.yml: autostart_enabled: {enabled}）")
         if enabled:
-            print("提示：程序需要管理员权限，登录后可能弹出一次 UAC 确认")
+            print("提示：常驻调度与脚本链均以当前用户权限运行，开机自启无需 UAC 确认")
         sys.exit(0)
 
     def main(self, args) -> None:
@@ -221,14 +221,19 @@ class ScriptChainerLauncher(ExeLauncher):
             print("错误：参数 --shutdown 只能在指定 --onedragon 时使用")
             sys.exit(1)
 
-        # 一次性任务需要拿到真实退出码，提权后必须等待；
-        # 常驻调度与 GUI 是长驻进程，提权后立即返回，不阻塞父进程。
-        one_shot = args.plan or args.run_now or args.onedragon
+        # 无人值守优先：GUI、常驻调度、脚本链默认都在当前用户权限下运行，
+        # 开机自启全程不弹 UAC。仅当 run.yml 显式开启 elevate_scripts 时，
+        # 脚本链子进程才申请管理员权限（用于游戏被手动设为管理员运行的场景）。
+        elevate_scripts = False
+        if args.onedragon:
+            from script_chainer.config.run_config import RunConfig
+            elevate_scripts = RunConfig().elevate_scripts
 
-        if not pyuac.isUserAdmin():
+        if args.onedragon and elevate_scripts and not pyuac.isUserAdmin():
             # UAC 被取消时 ShellExecuteEx 会同步抛错，统一转为退出码 6，
             # 避免父进程在什么都没启动的情况下报成功。
-            self.elevate(wait=one_shot)
+            # one_shot 必须等待，子进程的真实退出码才能传回常驻调度。
+            self.elevate(wait=True)
 
         if args.daemon or args.plan or args.run_now:
             from script_chainer.win_exe.scheduler_daemon import run_daemon, run_plan_cli
