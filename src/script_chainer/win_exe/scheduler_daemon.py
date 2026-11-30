@@ -18,6 +18,11 @@ from script_chainer.services.chain_schedule import (
     resolve_chains_for_date,
     split_missing_chains,
 )
+from script_chainer.services.elevated_runner import (
+    probe_elevated,
+    run_via_task,
+    task_registered,
+)
 from script_chainer.services.run_reporter import build_plan_text
 from script_chainer.services.run_state import DailyRunState
 from script_chainer.services.single_instance import SingleInstanceLock
@@ -48,6 +53,49 @@ _DAEMON_LOG_MAX_BYTES = 512 * 1024
 
 def _state_dir() -> Path:
     return Path(os_utils.get_path_under_work_dir('config', 'state'))
+
+
+_elevated_task_ok: bool | None = None
+"""提权计划任务自检结果：None 表示未自检，True 可用，False 不可用。"""
+
+
+def _probe_elevated_runner(run_config: RunConfig) -> None:
+    """自检提权计划任务，避免脚本链反复以普通权限跑挂。
+
+    常驻调度保持标准权限，脚本链靠预先注册的计划任务提权。任务未注册、
+    被禁用或拿不到管理员权限时这里要尽早告警，否则 MAA 之类的脚本会在
+    每次运行时卡到超时才失败。
+    """
+    global _elevated_task_ok
+
+    if not run_config.elevate_scripts:
+        _elevated_task_ok = None
+        return
+
+    if not task_registered():
+        _elevated_task_ok = False
+        log_line(
+            '已开启「脚本链以管理员权限运行」，但计划任务未注册：'
+            '脚本链将以普通权限运行，需要管理员权限的脚本会失败。'
+            '请在运行策略里关闭再打开该开关，并按提示确认一次 UAC',
+            level='ERROR',
+        )
+        return
+
+    log_line('自检提权计划任务…')
+    admin = probe_elevated(log=log_line)
+    if admin is True:
+        _elevated_task_ok = True
+        log_line('计划任务自检通过：脚本链将以管理员权限运行', level='PASS')
+    elif admin is False:
+        _elevated_task_ok = False
+        log_line(
+            '计划任务自检失败：任务未获得管理员权限，脚本链回退为普通权限运行',
+            level='ERROR',
+        )
+    else:
+        _elevated_task_ok = None
+        log_line('计划任务自检未返回结果，运行时再尝试通过计划任务执行', level='WARN')
 
 
 def _now() -> str:
@@ -99,26 +147,46 @@ def run_chain_process(
     chain_name: str,
     deadline_at: float | None = None,
     report_json: str | None = None,
+    run_config: RunConfig | None = None,
 ) -> int:
-    """以子进程方式运行单条脚本链，返回退出码。
+    """运行单条脚本链，返回退出码。
 
-    使用子进程而不是进程内调用，保证某条链崩溃不会带崩常驻调度。
+    默认以子进程方式直接运行，保证某条链崩溃不会带崩常驻调度。
+    开启 `elevate_scripts` 时改由提权计划任务执行：常驻调度保持标准权限，
+    脚本链拿到管理员权限（MAA 的 Win32 控制器必需），且不再弹 UAC。
 
     Args:
         chain_name: 脚本链名称。
         deadline_at: 全局截止时间戳（秒），传给 runner 以约束单条链的运行时长。
         report_json: 该链报告 JSON 输出路径，None 表示由 runner 写默认位置。
+        run_config: 运行策略；None 时读取 config/run.yml。
     """
     command, work_dir = build_runner_command(
-        chain_name, deadline_at=deadline_at, report_json=report_json,
+        chain_name, deadline_at=deadline_at, report_json=report_json, no_elevate=True,
     )
+    run_config = run_config or RunConfig()
     log_line(f'启动脚本链 {chain_name}')
-    try:
-        completed = subprocess.run(command, cwd=work_dir, check=False)
-        exit_code = completed.returncode
-    except OSError as e:
-        log_line(f'脚本链 {chain_name} 启动失败: {e}', level='ERROR')
-        return EXIT_RUN_FAILED
+
+    exit_code: int | None = None
+    attempted_task = False
+    if run_config.elevate_scripts and _elevated_task_ok is not False:
+        attempted_task = True
+        exit_code = run_via_task(command, cwd=work_dir, log=log_line)
+        if exit_code is not None:
+            log_line(f'脚本链 {chain_name} 由计划任务以管理员权限运行')
+
+    if exit_code is None:
+        if attempted_task:
+            log_line(
+                f'脚本链 {chain_name} 未能通过计划任务运行，回退为普通权限',
+                level='WARN',
+            )
+        try:
+            completed = subprocess.run(command, cwd=work_dir, check=False)
+            exit_code = completed.returncode
+        except OSError as e:
+            log_line(f'脚本链 {chain_name} 启动失败: {e}', level='ERROR')
+            return EXIT_RUN_FAILED
 
     if exit_code == EXIT_OK:
         log_line(f'脚本链 {chain_name} 完成', level='PASS')
@@ -216,7 +284,12 @@ def run_plan_once(
             break
 
         report_path = _state_dir() / f'chain-{chain_name}.json'
-        code = run_chain_process(chain_name, deadline_at=deadline_at, report_json=str(report_path))
+        code = run_chain_process(
+            chain_name,
+            deadline_at=deadline_at,
+            report_json=str(report_path),
+            run_config=run_config,
+        )
         plan_chains.append({
             'chain': chain_name,
             'exit_code': code,
@@ -397,17 +470,32 @@ def run_plan_cli(
     return exit_code
 
 
-def _shutdown_if_configured(run_config: RunConfig) -> bool:
-    """计划跑完后按配置关机。
+def _shutdown_if_configured(run_config: RunConfig, exit_code: int) -> bool:
+    """计划跑完后按配置关机，但只在本轮全部成功时才真正关机。
+
+    关机意味着人会离开电脑，链路里任何一步失败都必须留下来给人看，
+    所以失败时只记一条日志，不关机。
+
+    Args:
+        run_config: 运行配置，``shutdown_after_run`` 大于 0 表示启用了关机。
+        exit_code: 本轮 ``run_plan_once`` 的退出码，``EXIT_OK`` 才算全部成功。
 
     Returns:
-        True 表示已安排关机，调用方应结束常驻循环；False 表示未配置关机。
+        True 表示已安排关机，调用方应结束常驻循环；False 表示未关机
+        （未配置关机，或本轮没有全部成功）。
     """
     seconds = run_config.shutdown_after_run
     if seconds <= 0:
         return False
+    if exit_code != EXIT_OK:
+        log_line(
+            f'本轮未全部成功（退出码 {exit_code}），按配置不关机，'
+            f'以便查看失败详情；确认无遗留问题后再手动关机',
+            level='WARN',
+        )
+        return False
     from one_dragon.utils import cmd_utils
-    log_line(f'按配置在 {seconds} 秒后关机，可用 shutdown /a 取消')
+    log_line(f'本轮全部成功，按配置在 {seconds} 秒后关机，可用 shutdown /a 取消')
     cmd_utils.shutdown_sys(seconds)
     return True
 
@@ -516,6 +604,7 @@ def run_daemon(wait: bool = False, fail_fast: bool = False) -> int:
     tray = _start_tray(stop_event)
 
     log_line(f'常驻调度已启动：{_policy_summary(run_config, window)}')
+    _probe_elevated_runner(run_config)
 
     last_note = ''
     try:
@@ -536,6 +625,7 @@ def run_daemon(wait: bool = False, fail_fast: bool = False) -> int:
                     if not refreshed.scheduler_enabled:
                         log_line('运行策略已关闭常驻调度，调度进程退出')
                         return EXIT_OK
+                    elevate_changed = refreshed.elevate_scripts != run_config.elevate_scripts
                     run_config = refreshed
                     try:
                         window = refreshed.run_window
@@ -546,6 +636,8 @@ def run_daemon(wait: bool = False, fail_fast: bool = False) -> int:
                     window_text = window.describe() if window is not None else '不限时间'
                     log_line(f'运行策略已热更新：{_policy_summary(run_config, window)}')
                     last_note = ''
+                    if elevate_changed:
+                        _probe_elevated_runner(run_config)
 
             now = datetime.datetime.now()
             today = now.date()
@@ -592,7 +684,7 @@ def run_daemon(wait: bool = False, fail_fast: bool = False) -> int:
             finally:
                 state.mark_finished(today, chains, exit_code, started_at=started_at)
 
-            if exit_code != EXIT_CONFIG_ERROR and _shutdown_if_configured(run_config):
+            if _shutdown_if_configured(run_config, exit_code):
                 log_line('已安排关机，常驻调度退出')
                 return exit_code
 

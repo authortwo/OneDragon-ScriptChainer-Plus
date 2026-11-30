@@ -37,6 +37,12 @@ a = Analysis(
         'win32api',
         'win32con',
         'pythoncom',
+        'pywintypes',
+        'win32event',
+        'win32security',
+        # 通过任务计划程序 COM 接口以最高权限运行脚本链
+        'win32com',
+        'win32com.client',
         # 原生标题栏跟随应用内深浅主题
         'script_chainer.win_exe.titlebar',
         'one_dragon.base.controller.pc_clipboard',

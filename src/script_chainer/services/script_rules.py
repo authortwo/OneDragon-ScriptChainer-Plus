@@ -168,6 +168,22 @@ def _compile(pattern: object) -> re.Pattern | None:
         return None
 
 
+BUILTIN_FATAL_PATTERNS: tuple[re.Pattern, ...] = (
+    re.compile('此控制器需要管理员权限运行'),
+    re.compile(r'TaskFlowExecutionError\b'),
+)
+"""跨脚本共用、确定无法自愈的致命错误。
+
+这两类失败重试没有意义：
+- 「此控制器需要管理员权限运行」是 MAA 的 Win32 控制器拿不到高完整性级别，
+  再跑多少次都一样；
+- ``TaskFlowExecutionError`` 表示任务流已抛异常中止，脚本只会挂在 GUI 上。
+
+脚本配置了 fail_fast 时默认叠加这两条，避免「配置里漏写 → 白白等 300 秒静默超时」。
+用户仍可用 ``ignore_patterns`` 显式豁免。
+"""
+
+
 def _as_int(value: object, default: int) -> int:
     try:
         return int(value)
@@ -198,16 +214,16 @@ def parse_fail_fast(raw: object) -> FailFastRule:
     """
     if not isinstance(raw, dict):
         return FailFastRule()
-    error_patterns = _pattern_list(raw.get('error_patterns'))
+    user_patterns = _pattern_list(raw.get('error_patterns'))
     action = str(raw.get('action') or '').strip()
     if action not in FAIL_FAST_ACTIONS:
         action = 'stop_task' if raw.get('stop') is True else DEFAULT_FAIL_FAST_ACTION
     return FailFastRule(
-        # 未配置任何错误正则时规则无意义，直接视为关闭
-        enabled=raw.get('enabled', True) is not False and bool(error_patterns),
+        # 未配置任何错误正则时规则无意义，直接视为关闭（内置致命模式不单独启用规则）
+        enabled=raw.get('enabled', True) is not False and bool(user_patterns),
         grace_seconds=max(0, _as_int(raw.get('grace_seconds'), DEFAULT_FAIL_FAST_GRACE_SECONDS)),
         action=action,
-        error_patterns=error_patterns,
+        error_patterns=[*BUILTIN_FATAL_PATTERNS, *user_patterns],
         ignore_patterns=_pattern_list(raw.get('ignore_patterns')),
     )
 

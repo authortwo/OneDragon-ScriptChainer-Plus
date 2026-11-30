@@ -22,6 +22,9 @@ else:  # 非 Windows 上保持可导入，运行时自动降级为无托盘
 _TRAY_MUTEX_NAME = 'Local\\OneDragonScriptChainerTray'
 """同一会话只允许一个托盘图标：GUI 与 daemon 谁先启动谁持有。"""
 
+_GUI_INSTANCE_MUTEX_NAME = 'Local\\OneDragonScriptChainerGuiInstance'
+"""同一会话只允许一个界面进程：重复双击只唤醒已有窗口，不再新起托盘。"""
+
 _GUI_EXIT_EVENT_NAME = 'Local\\OneDragonScriptChainerGuiExit'
 """daemon 托盘退出时通知界面进程一并结束。"""
 
@@ -57,6 +60,44 @@ def acquire_tray_ownership():
 
 def release_tray_ownership(handle) -> None:
     """释放托盘所有权，供托盘关闭或进程退出时调用。"""
+    if handle is None or sys.platform != 'win32':
+        return
+    try:
+        win32event.ReleaseMutex(handle)
+    except Exception:
+        pass
+    try:
+        win32api.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def acquire_gui_instance():
+    """尝试成为本会话唯一的界面进程。
+
+    Returns:
+        互斥体句柄表示取得；None 表示已有界面进程在运行；非 Windows 返回 True
+        表示不做单实例限制（仍可正常启动）。
+    """
+    if sys.platform != 'win32':
+        return True
+    try:
+        mutex = win32event.CreateMutex(None, False, _GUI_INSTANCE_MUTEX_NAME)
+        result = win32event.WaitForSingleObject(mutex, 0)
+    except Exception as e:
+        print(f'获取界面单实例锁失败：{e}', file=sys.stderr)
+        return None
+    if result in (win32con.WAIT_OBJECT_0, win32con.WAIT_ABANDONED):
+        return mutex
+    try:
+        win32api.CloseHandle(mutex)
+    except Exception:
+        pass
+    return None
+
+
+def release_gui_instance(handle) -> None:
+    """释放界面单实例锁。"""
     if handle is None or sys.platform != 'win32':
         return
     try:
@@ -249,8 +290,17 @@ class SystemTray:
         Returns:
             True 表示图标已显示；False 表示已有其他进程持有托盘或非 Windows。
         """
-        if sys.platform != 'win32' or self._thread is not None:
+        if sys.platform != 'win32':
             return False
+        if self._thread is not None:
+            if self._thread.is_alive():
+                return False
+            # 上一次托盘线程已退出（消息循环异常结束），先清掉残留状态再重建，
+            # 否则 running 恒为 False、start 又直接返回，会永久失去托盘。
+            self._thread = None
+            self._thread_id = None
+            release_tray_ownership(self._ownership)
+            self._ownership = None
         ownership = acquire_tray_ownership()
         if ownership is None:
             return False

@@ -577,5 +577,53 @@ class FailFastActionTest(unittest.TestCase):
         self.assertEqual(violation.reason, 'task_error')
 
 
+class BuiltinFatalPatternTest(unittest.TestCase):
+    """MAA 权限不足 / 任务流异常：配置漏写也要能快速终止。"""
+
+    ADMIN_LINE = ('[2026-11-30 04:28:54,221][ERROR][task_flow.py][L2214][connect_device]'
+                  ' | 此控制器需要管理员权限运行')
+    FLOW_LINE = 'app.core.runner.task_flow.TaskFlowExecutionError: 此控制器需要管理员权限运行'
+    CONNECT_LINE = ('[2026-11-30 04:28:54,853][DEBUG][notice.py][L1062][send_notice]'
+                    ' | 发送通知 WHEN_CONNECT_FAILED (3): 设备连接失败')
+
+    def _rules(self, **kwargs):
+        from script_chainer.services.script_rules import parse_fail_fast
+
+        return parse_fail_fast({
+            'enabled': True,
+            'action': 'stop_task',
+            'grace_seconds': 0,
+            'error_patterns': ['任务超时'],
+            **kwargs,
+        })
+
+    def _stops(self, line, **kwargs):
+        monitor = LogRuleMonitor(fail_fast=self._rules(**kwargs))
+        monitor.feed(line, now=0.0)
+        return monitor.check(now=1.0) is not None
+
+    def test_admin_permission_error_stops(self):
+        self.assertTrue(self._stops(self.ADMIN_LINE))
+
+    def test_task_flow_error_stops(self):
+        self.assertTrue(self._stops(self.FLOW_LINE))
+
+    def test_connect_failure_via_user_pattern(self):
+        rules = self._rules(error_patterns=['设备连接失败'])
+        monitor = LogRuleMonitor(fail_fast=rules)
+        monitor.feed(self.CONNECT_LINE, now=0.0)
+        self.assertIsNotNone(monitor.check(now=1.0))
+
+    def test_ignore_pattern_can_exempt(self):
+        self.assertFalse(self._stops(self.ADMIN_LINE, ignore_patterns=['管理员权限']))
+
+    def test_no_user_patterns_keeps_rule_disabled(self):
+        from script_chainer.services.script_rules import parse_fail_fast
+
+        rule = parse_fail_fast({'enabled': True, 'action': 'stop_task'})
+        # 内置致命模式不单独把规则打开：用户没配 error_patterns 就是不启用
+        self.assertFalse(rule.enabled)
+
+
 if __name__ == '__main__':
     unittest.main()

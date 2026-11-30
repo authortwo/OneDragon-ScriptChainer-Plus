@@ -34,6 +34,8 @@ END_REASON_ENV_ERROR = 'env_error'
 END_REASON_CRASH = 'crash'
 END_REASON_CANCELLED = 'cancelled'
 END_REASON_MISSING = 'missing'
+END_REASON_PROCESS_LOST = 'process_lost'
+"""启动后很快退出、且找不到可接管的实际进程：任务并未真正运行。"""
 
 
 @dataclass

@@ -165,7 +165,11 @@ class RunConfig(YamlConfig):
 
     @property
     def shutdown_after_run(self) -> int:
-        """计划跑完后是否关机：0 不关机，大于 0 表示关机延迟秒数。"""
+        """全部成功后是否关机：0 不关机，大于 0 表示关机延迟秒数。
+
+        只有整条计划（所有脚本链、所有脚本）全部成功才会真正关机；
+        任一脚本失败、到达截止时间或有链被跳过时都保持开机，便于查看现场。
+        """
         try:
             return max(0, int(self.get('shutdown_after_run', 0)))
         except (TypeError, ValueError):

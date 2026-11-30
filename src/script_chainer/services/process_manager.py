@@ -334,6 +334,7 @@ class ProcessManager:
         target_process: list[ProcessInfo] | None = None,
         search_timeout: float = 60,
         stdout_callback: Callable[[str], None] | None = None,
+        snapshot_targets: list[ProcessInfo] | None = None,
     ) -> bool:
         """启动子进程。
 
@@ -344,6 +345,8 @@ class ProcessManager:
             target_process: 目标进程信息列表（用于追踪 launcher 启动的子进程）。
             search_timeout: 搜索目标进程的超时时间（秒）。
             stdout_callback: 子进程输出回调，每行调用一次。为 None 时不捕获输出。
+            snapshot_targets: 启动前先记录这些候选进程的 PID，后续回绑时排除，
+                避免把启动前就存在的同名进程当成本次任务的进程。
 
         Returns:
             是否成功启动并追踪到进程。
@@ -353,8 +356,9 @@ class ProcessManager:
         else:
             self.clear()
 
-        if target_process is not None:
-            self._target_pid_snapshot = collect_matching_process_pids(target_process)
+        candidates = target_process if target_process is not None else snapshot_targets
+        if candidates is not None:
+            self._target_pid_snapshot = collect_matching_process_pids(candidates)
 
         command = [program]
         if args:
@@ -439,6 +443,57 @@ class ProcessManager:
                 return True
             time.sleep(poll_interval)
         return False
+
+    def rebind(
+        self,
+        targets: list[ProcessInfo],
+        root_dir: str | None = None,
+        exclude_pids: set[int] | None = None,
+    ) -> psutil.Process | None:
+        """在直接跟踪的进程退出后，重新接管实际仍在运行的目标进程。
+
+        跟丢的典型场景：启动器把任务交给同目录的另一个进程（如 venv 里的
+        python），或自身以新 PID 重新拉起界面后立即退出。此时直接跟踪的
+        `Popen` 已消失，若就此认定「脚本被关闭」，会把没跑的任务记成成功。
+
+        只接受「启动前不存在」且「可执行文件位于 root_dir 下」的进程，
+        避免误接管同机的其它 python / 同名程序。
+
+        Args:
+            targets: 候选进程匹配条件。
+            root_dir: 可执行文件必须位于该目录之下；None 表示不限制。
+            exclude_pids: 额外排除的 PID。
+
+        Returns:
+            重新接管到的进程；没有可接管的进程时返回 None。
+        """
+        if not targets:
+            return None
+
+        excluded = set(exclude_pids or ())
+        excluded |= self._target_pid_snapshot
+        excluded |= _protected_pids()
+        if self.process is not None:
+            # 已退出的旧 PID 也要排除：Windows 会复用 PID，避免绑到复用的新进程
+            excluded.add(self.process.pid)
+        if self.target_process is not None:
+            excluded.add(self.target_process.pid)
+
+        for proc in psutil.process_iter(['pid', 'name', 'exe']):
+            try:
+                if proc.pid in excluded:
+                    continue
+                if not any(match_process(proc, target) for target in targets):
+                    continue
+                if root_dir:
+                    exe = proc.info.get('exe')
+                    if exe and not _is_under_dir(exe, root_dir):
+                        continue
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+            self.target_process = proc
+            return proc
+        return None
 
     def _search_in_children(self, targets: list[ProcessInfo]) -> psutil.Process | None:
         """从已启动子进程的后代中搜索匹配的目标进程。

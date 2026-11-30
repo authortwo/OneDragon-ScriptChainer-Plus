@@ -43,6 +43,7 @@ from script_chainer.config.script_config import (
 )
 from script_chainer.services import chain_schedule, log_rules, push_settings
 from script_chainer.services.autostart import launch_daemon_now, launch_plan_now
+from script_chainer.services.elevated_runner import ensure_task_registered, task_registered
 from script_chainer.services.script_rules import parse_fail_fast, parse_loop
 from script_chainer.services.run_state import (
     STATUS_INTERRUPTED,
@@ -273,6 +274,7 @@ def run_config_payload() -> dict:
         'on_locked': config.on_locked,
         'keep_awake': config.keep_awake,
         'elevate_scripts': config.elevate_scripts,
+        'runner_task_registered': task_registered(),
         'run_as_sid': config.run_as_sid,
         'run_as_sid_action': config.run_as_sid_action,
         'autostart_enabled': config.autostart_enabled,
@@ -995,7 +997,15 @@ def create_app(on_theme_change=None) -> FastAPI:
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
-        return run_config_payload()
+        warning = None
+        if config.elevate_scripts:
+            # 首次开启需要一次 UAC 注册提权计划任务，之后由常驻调度静默触发
+            warning = ensure_task_registered()
+
+        payload = run_config_payload()
+        if warning:
+            payload['warning'] = warning
+        return payload
 
     @app.put('/api/run-config/schedule')
     def update_schedule(body: SchedulePatch) -> dict:

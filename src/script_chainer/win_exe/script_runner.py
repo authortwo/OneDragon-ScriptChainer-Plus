@@ -80,6 +80,25 @@ _ERROR_LINE_PATTERN = re.compile(
 )
 """识别脚本输出中疑似错误行的粗粒度正则，用于填充报告的错误摘要。"""
 
+_REBIND_FAST_EXIT_SECONDS = 30.0
+"""启动后多少秒内退出算「秒退」。游戏脚本跑完一个任务不可能这么快。"""
+
+_REBIND_MIN_OUTPUT_LINES = 3
+"""少于多少行实质输出算「没真正跑起来」。
+
+启动器把任务转交给别的进程后自己退出时，我们收不到目标进程的 stdout，
+日志里通常只有一两行标题，这正是跟丢的典型特征。
+"""
+
+_REBIND_MAX_ROUNDS = 5
+"""同一次运行里最多回绑几次，避免启动器反复重生导致无限接管。"""
+
+_REBIND_GRACE_SECONDS = 15.0
+"""发现进程消失后，给「实际进程稍后起来」留的宽限时间。
+
+启动器常常是「先退出、子进程随后才就绪」，立刻判跟丢会误伤正常场景。
+"""
+
 # 当前活跃的 ProcessManager，用于信号处理时清理
 _active_pm: ProcessManager | None = None
 
@@ -113,6 +132,18 @@ class _RunMonitorState:
     """命中的完成标志原文（脚本输出里匹配 done_patterns 的那一行）。"""
     warnings: list[str] = field(default_factory=list)
     """按 ``fail_fast.action=report`` 只登记、未终止的命中。"""
+    started_at: float = field(default_factory=time.time)
+    """本次脚本启动时刻，用于识别「启动后秒退」的进程跟丢。"""
+    rebind_infos: list[ProcessInfo] = field(default_factory=list)
+    """进程跟丢时的回绑候选条件。"""
+    rebind_count: int = 0
+    """已回绑次数。"""
+    rebound: bool = False
+    """是否接管过非本进程启动的目标进程；接管后拿不到 stdout，静默超时失效。"""
+    lost_at: float | None = None
+    """首次发现「脚本进程消失且接不上实际进程」的时刻，用于卡住宽限期。"""
+    output_lines: int = 0
+    """脚本输出的非空行数，用于区分「真跑过」和「启动器刚起来就退出」。"""
 
 
 class _TeeWriter:
@@ -153,6 +184,51 @@ def _get_target_process_infos(script_path: str, configured_process_name: list[st
 def _format_process_hint(field_label: str, process_names: str | list[str] | None) -> str:
     display = ' / '.join(normalize_process_names(process_names)) or '(空)'
     return f'如长时间未检测到进程，请检查“{field_label}”填写是否正确：{display}'
+
+
+def _build_rebind_infos(script_config: ScriptConfig) -> list[ProcessInfo]:
+    """构造「进程跟丢后回绑」的候选条件。
+
+    优先用配置里的「启动后实际运行的程序」；没配时退化为启动文件本身
+    的可执行名——部分启动器会以同名的新进程接手任务（单实例转发）。
+    回绑时还会按脚本所在目录过滤，避免绑到同机的其它同名进程。
+    """
+    infos = _get_target_process_infos(script_config.script_path, script_config.script_process_name)
+    if infos:
+        return infos
+    name = PurePath(script_config.script_path).name
+    return [ProcessInfo(name=name)] if name else []
+
+
+def _try_rebind(
+    script_config: ScriptConfig,
+    pm: ProcessManager,
+    state: _RunMonitorState,
+) -> bool:
+    """尝试把监控对象切换到实际仍在运行的进程。
+
+    Returns:
+        是否成功接管。接管后应重新判断运行状态，不能直接按「脚本被关闭」收尾。
+    """
+    if state.rebind_count >= _REBIND_MAX_ROUNDS or not state.rebind_infos:
+        return False
+
+    proc = pm.rebind(
+        state.rebind_infos,
+        root_dir=str(PurePath(script_config.script_path).parent) or None,
+    )
+    if proc is None:
+        return False
+
+    state.rebind_count += 1
+    state.rebound = True
+    state.script_ever_existed = True
+    print_message(
+        f'脚本进程已退出，接管实际运行的进程 {pm.main_name or "?"} (pid={pm.main_pid}) '
+        f'{script_config.script_display_name}',
+        level='PASS',
+    )
+    return True
 
 
 class _RunnerExitController:
@@ -359,6 +435,7 @@ def _make_stdout_callback(
             # 空行不算「有输出」，否则脚本狂打空行就能把静默超时拖死
             if text.strip():
                 state.last_log_time = time.time()
+                state.output_lines += 1
             if not state.first_error and _looks_like_error_line(text):
                 state.first_error = text.strip()[:300]
             if not state.done_matched:
@@ -424,6 +501,7 @@ def _launch_script(
             stdout_callback=_make_stdout_callback(
                 display_name, log_notifier, state, rules, script_config.done_patterns,
             ),
+            snapshot_targets=state.rebind_infos if state is not None else None,
         )
     except LauncherExitError as e:
         log.error('启动器异常退出: %s', e, exc_info=True)
@@ -583,9 +661,33 @@ def _monitor_script_done(
             )
             script_hint_printed = True
 
+        # 进程跟丢回绑：启动器把任务转交给别的进程（如 venv 里的 python）
+        # 后自己退出时，直接跟踪的 Popen 消失并不代表任务结束。先尝试接管
+        # 实际进程继续监控，接不上再按「启动后秒退」判失败，绝不记成功。
+        now = time.time()
+        process_lost = False
+        if script_closed and not state.done_matched and not state.rebound:
+            # 已经接管过实际进程的，它的退出就是正常结束，不再判跟丢
+            elapsed = now - state.started_at
+            suspicious = (
+                elapsed <= _REBIND_FAST_EXIT_SECONDS
+                or state.output_lines < _REBIND_MIN_OUTPUT_LINES
+            )
+            if suspicious:
+                if _try_rebind(script_config, pm, state):
+                    script_closed = False
+                    state.last_log_time = now
+                    state.lost_at = None
+                else:
+                    process_lost = True
+                    if state.lost_at is None:
+                        state.lost_at = now
+
         # 判断完成条件
+        # process_lost 期间脚本进程的消失还不算数：可能只是启动器退出了，
+        # 实际任务进程还在起来，等接上或过了宽限期再定论。
         if script_config.check_done == CheckDoneMethods.GAME_OR_SCRIPT_CLOSED.value.value:
-            if game_closed or script_closed:
+            if game_closed or (script_closed and not process_lost):
                 is_done = True
                 print_message(f'游戏或脚本被关闭 {script_config.game_display_name}', level='PASS')
         elif script_config.check_done == CheckDoneMethods.GAME_CLOSED.value.value:
@@ -593,7 +695,7 @@ def _monitor_script_done(
                 is_done = True
                 print_message(f'游戏被关闭 {script_config.game_display_name}', level='PASS')
         elif script_config.check_done == CheckDoneMethods.SCRIPT_CLOSED.value.value:
-            if script_closed:
+            if script_closed and not process_lost:
                 is_done = True
                 print_message(f'脚本被关闭 {script_config.script_display_name}', level='PASS')
         else:
@@ -604,8 +706,6 @@ def _monitor_script_done(
                 error_summary=f'未知的检查结束方式 {script_config.check_done}',
             )
 
-        now = time.time()
-
         # 总运行超时检查
         if now - start_time > script_config.run_timeout_seconds:
             print_message(f'脚本运行超时 {script_config.script_display_name}', level='ERROR')
@@ -614,6 +714,28 @@ def _monitor_script_done(
                 end_reason=run_verdict.END_REASON_TIMEOUT,
                 error_summary=state.first_error or '脚本运行超时',
             )
+
+        # 跟丢且接不上实际进程：启动后短时间内退出说明任务根本没跑起来，
+        # 不能按 check_done 记成功（原来的「3 秒退出判 OK」就是这么来的）
+        if process_lost and not state.done_matched and not game_closed:
+            elapsed = now - state.started_at
+            lost_for = now - (state.lost_at if state.lost_at is not None else now)
+            if lost_for >= _REBIND_GRACE_SECONDS:
+                summary = (
+                    f'脚本进程运行 {elapsed:.0f} 秒后退出（仅 {state.output_lines} 行输出），'
+                    f'且 {lost_for:.0f} 秒内未找到可接管的实际运行进程（进程跟丢）；'
+                    f'请检查启动参数或「启动后实际运行的程序」配置'
+                )
+                print_message(
+                    f'进程跟丢 {script_config.script_display_name}：{summary}', level='ERROR',
+                )
+                return run_verdict.ScriptOutcome(
+                    run_verdict.FAIL,
+                    end_reason=run_verdict.END_REASON_PROCESS_LOST,
+                    error_summary=summary,
+                )
+            # 宽限期内：实际进程可能还在启动中，别急着按「脚本被关闭」收尾
+            is_done = False
 
         if is_done or state.done_matched:
             end_reason = run_verdict.END_REASON_CHECK_DONE
@@ -646,8 +768,11 @@ def _monitor_script_done(
             raise _DeadlineReachedError()
 
         # 静默超时检查（无日志输出超时，触发重启）
+        # 回绑后目标进程不是本进程启动的，stdout 管道没有接上，收不到任何
+        # 输出 —— 此时静默判据会一直成立，只能退化为按进程存活 + 总超时兜底。
         if (
             no_log_timeout > 0
+            and not state.rebound
             and state.last_log_time is not None
             and now - state.last_log_time > no_log_timeout
         ):
@@ -798,7 +923,7 @@ def _run_script_once(
         ) or None
 
     # 1. 启动脚本子进程
-    state = _RunMonitorState()
+    state = _RunMonitorState(rebind_infos=_build_rebind_infos(script_config))
     rules = LogRuleMonitor(
         parse_fail_fast(script_config.fail_fast),
         parse_stall(script_config.stall),
@@ -1698,9 +1823,18 @@ def _run_chain_locked(
             _push_chain_report(ctx, report)
             privacy_screen.stop()
 
+        # 只有整条链全部成功才关机：失败时让机器保持开机，日志和窗口都还在，
+        # 方便第一时间定位问题（一次失败就关机等于把现场也关掉了）
         if shutdown_delay > 0:
-            cmd_utils.shutdown_sys(shutdown_delay)
-            print_message('准备关机')
+            if exit_code == EXIT_OK:
+                cmd_utils.shutdown_sys(shutdown_delay)
+                print_message(f'{shutdown_delay} 秒后关机')
+            else:
+                print_message(
+                    f'本轮未全部成功（退出码 {exit_code}），'
+                    f'按「仅全部成功才关机」策略保持开机',
+                    level='ERROR',
+                )
 
         print_message('5秒后关闭本窗口')
         _exit_controller.wait(5)

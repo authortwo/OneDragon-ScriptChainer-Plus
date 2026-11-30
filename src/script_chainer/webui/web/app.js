@@ -1325,7 +1325,11 @@ function PolicyPage({ data, refresh, notify }) {
         }),
       });
       setForm(payload);
-      notify(payload.issues.length ? `已保存，仍有 ${payload.issues.length} 项配置问题` : '运行策略已保存', payload.issues.length > 0);
+      if (payload.warning) {
+        notify(payload.warning, true);
+      } else {
+        notify(payload.issues.length ? `已保存，仍有 ${payload.issues.length} 项配置问题` : '运行策略已保存', payload.issues.length > 0);
+      }
       refresh();
     } catch (e) {
       notify(e.message, true);
@@ -1383,11 +1387,13 @@ function PolicyPage({ data, refresh, notify }) {
       <${Card} title="每日行为" icon="activity" sub="一天内的执行与电源行为">
         <${ToggleRow} title="每日只运行一次" desc="关闭后窗口内会反复执行" on=${form.once_per_day} onChange=${(value) => patch('once_per_day', value)} />
         <${ToggleRow} title="运行期保持唤醒" desc="阻止系统睡眠与熄屏，结束后自动恢复" on=${form.keep_awake} onChange=${(value) => patch('keep_awake', value)} />
-        <${ToggleRow} title="脚本链申请管理员权限" desc="默认关闭即可无人值守；仅当游戏被手动设为管理员运行时才需要开启（会弹 UAC）" on=${form.elevate_scripts} onChange=${(value) => patch('elevate_scripts', value)} />
+        <${ToggleRow} title="脚本链以管理员权限运行" desc="MAA 等脚本需要管理员权限；开启后由计划任务提权执行，首次需确认一次 UAC，之后不再弹窗" on=${form.elevate_scripts} onChange=${(value) => patch('elevate_scripts', value)} />
+        ${form.elevate_scripts && form.runner_task_registered === false ? html`
+          <div class="notice hint mt">计划任务尚未注册：保存后会弹一次 UAC 完成注册，否则脚本链仍以普通权限运行。</div>` : null}
         <${ToggleRow} title="启用内置常驻调度" on=${form.scheduler_enabled} onChange=${(value) => patch('scheduler_enabled', value)} />
         <${ToggleRow} title="随系统登录自启" desc="写入当前用户注册表 Run 项" on=${form.autostart_enabled} onChange=${(value) => patch('autostart_enabled', value)} />
         <div class="mt">
-          <${Field} label="跑完关机延迟（秒）" hint="0 表示不关机">
+          <${Field} label="跑完关机延迟（秒）" hint="0 表示不关机；仅当整条计划全部成功才会关机，有脚本失败时保持开机">
             <input class="input" type="number" value=${form.shutdown_after_run} onInput=${(e) => patch('shutdown_after_run', e.target.value)} />
           <//>
         </div>
@@ -1460,6 +1466,7 @@ const END_REASON_LABEL = {
   deadline: '到达截止时间',
   crash: '崩溃',
   cancelled: '被中断',
+  process_lost: '进程跟丢',
 };
 
 const VERDICT_BADGE = {

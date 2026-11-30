@@ -126,6 +126,55 @@ class TrayDaemonTest(unittest.TestCase):
             reset_gui_exit_event(handle)
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows only')
+    def test_gui_instance_is_exclusive(self):
+        """界面单实例锁：已持有时其他线程（模拟其他进程）拿不到。"""
+        from script_chainer.win_exe.tray_icon import (
+            acquire_gui_instance, release_gui_instance,
+        )
+
+        first = acquire_gui_instance()
+        self.assertIsNotNone(first)
+        obtained = []
+
+        def worker():
+            obtained.append(acquire_gui_instance())
+
+        try:
+            thread = threading.Thread(target=worker)
+            thread.start()
+            thread.join(timeout=5)
+            self.assertEqual(obtained, [None])
+        finally:
+            release_gui_instance(first)
+
+        # 释放后应能重新取得，保证退出后重启不受影响。
+        again = acquire_gui_instance()
+        self.assertIsNotNone(again)
+        release_gui_instance(again)
+
+    def test_tray_can_restart_after_thread_exits(self):
+        """托盘线程异常退出后，start 应能重建而不是永久返回 False。"""
+        from script_chainer.win_exe import tray_icon
+
+        tray = tray_icon.SystemTray('unused.ico', lambda: None, lambda: (True, ''), lambda: None)
+        fake_thread = unittest.mock.Mock()
+        fake_thread.is_alive.return_value = False
+        tray._thread = fake_thread
+        tray._ownership = object()
+
+        with unittest.mock.patch.object(tray_icon, 'sys') as fake_sys, \
+             unittest.mock.patch.object(tray_icon, 'acquire_tray_ownership', return_value=object()) as acquire, \
+             unittest.mock.patch.object(tray_icon, 'release_tray_ownership') as release, \
+             unittest.mock.patch.object(tray_icon.threading, 'Thread') as thread_cls:
+            fake_sys.platform = 'win32'
+            thread_cls.return_value = unittest.mock.Mock()
+            self.assertTrue(tray.start())
+
+        release.assert_called_once()
+        acquire.assert_called_once()
+        self.assertIsNotNone(tray._ownership)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows only')
     def test_gui_open_and_alive_signal_roundtrip(self):
         from script_chainer.win_exe.tray_icon import (
             close_event_handle, create_gui_alive_event, create_gui_open_event,
@@ -156,6 +205,8 @@ class DaemonElevationTest(unittest.TestCase):
         args = unittest.mock.Mock()
         args.version = False
         args.autostart = None
+        args.register_runner_task = None
+        args.elevated_runner = False
         args.replay = None
         args.onedragon = False
         args.shutdown = 0
@@ -164,6 +215,7 @@ class DaemonElevationTest(unittest.TestCase):
         args.run_now = False
         args.wait = False
         args.fail_fast = False
+        args.no_elevate = False
         args.chain = '日常'
         args.debug_index = None
         args.deadline_at = None
@@ -184,12 +236,14 @@ class DaemonElevationTest(unittest.TestCase):
         instance = self._launcher()
         with unittest.mock.patch.object(launcher_mod.pyuac, 'isUserAdmin', return_value=False), \
              unittest.mock.patch.object(instance, 'elevate') as elevate, \
+             unittest.mock.patch.object(instance, '_detach_console') as detach_console, \
              unittest.mock.patch(
                  'script_chainer.win_exe.scheduler_daemon.run_daemon', return_value=0,
              ) as run_daemon:
             with self.assertRaises(SystemExit):
                 instance.main(self._launcher_args(daemon=True))
         elevate.assert_not_called()
+        detach_console.assert_called_once_with()
         run_daemon.assert_called_once_with(wait=False, fail_fast=False)
 
     def _run_onedragon(self, elevate_scripts: bool):

@@ -42,12 +42,37 @@ class _ServerThread(threading.Thread):
 
 
 def run_webui(browser: bool = False, debug: bool = False) -> int:
-    """启动 Web GUI。
+    """启动 Web GUI（单实例）。
+
+    重复双击时只唤醒已有窗口，不再新起进程，避免出现多个托盘图标
+    和关窗后无法再召回的僵尸界面进程。
 
     Args:
         browser: 不打开 pywebview 窗口，改用系统浏览器。
         debug: 打开 pywebview 调试。
     """
+    from script_chainer.win_exe.tray_icon import (
+        acquire_gui_instance,
+        release_gui_instance,
+        signal_gui_open,
+    )
+
+    instance = acquire_gui_instance()
+    if instance is None:
+        # 已有界面进程：重试一段时间等它把「显示窗口」事件建好，再唤醒它。
+        for _ in range(30):
+            if signal_gui_open():
+                break
+            time.sleep(0.1)
+        return 0
+    try:
+        return _run_webui(browser=browser, debug=debug)
+    finally:
+        release_gui_instance(instance)
+
+
+def _run_webui(browser: bool = False, debug: bool = False) -> int:
+    """在已取得单实例锁的前提下启动界面。"""
     from script_chainer.webui.server import create_app
     from script_chainer.win_exe.titlebar import apply_titlebar_theme
 

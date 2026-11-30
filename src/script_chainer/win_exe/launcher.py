@@ -1,5 +1,6 @@
 import argparse
 import ctypes
+import os
 import sys
 
 import pyuac
@@ -22,6 +23,8 @@ class ScriptChainerLauncher(ExeLauncher):
     - --daemon: 内置常驻调度，按周计划在时间窗内每天触发
     - --plan: 按今日周计划执行一次
     - --autostart on|off: 开启/关闭随系统登录自启常驻调度
+    - --register-runner-task on|off: 注册/删除「以最高权限运行脚本链」计划任务
+    - --elevated-runner: 内部参数，由上述计划任务调用，执行 daemon 写入的请求
     - --replay <日志>: 离线回放历史日志，用同一套规则重新判定
     """
 
@@ -79,6 +82,22 @@ class ScriptChainerLauncher(ExeLauncher):
             help="开启/关闭随系统登录自动启动常驻调度，并写入 config/run.yml",
         )
         parser.add_argument(
+            "--register-runner-task",
+            choices=("on", "off"),
+            default=None,
+            help="注册/删除「以最高权限运行脚本链」计划任务（注册需要一次管理员授权）",
+        )
+        parser.add_argument(
+            "--elevated-runner",
+            action="store_true",
+            help="内部参数：由计划任务调用，执行常驻调度写入的脚本链请求",
+        )
+        parser.add_argument(
+            "--no-elevate",
+            action="store_true",
+            help="内部参数：已由常驻调度决定运行级别，不再自行申请管理员权限",
+        )
+        parser.add_argument(
             "--deadline-at",
             type=float,
             default=None,
@@ -104,11 +123,25 @@ class ScriptChainerLauncher(ExeLauncher):
         )
 
     @staticmethod
-    def _hide_console() -> None:
-        """隐藏控制台窗口，用于 GUI 模式"""
-        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
-        if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    def _detach_console() -> None:
+        """彻底脱离控制台，避免 GUI / 常驻调度在任务栏留下终端窗口。
+
+        Windows 11 默认用 Windows Terminal 承载控制台，只隐藏 conhost 窗口时，
+        终端宿主仍会留在任务栏；关闭它会让整个进程退出。FreeConsole 会直接
+        断开控制台连接，使空的终端标签自动关闭。输出改写到 devnull，避免
+        后续 print 因句柄失效报错。
+        """
+        if sys.platform != 'win32':
+            return
+        try:
+            devnull = open(os.devnull, 'w', encoding='utf-8')
+            sys.stdout = devnull
+            sys.stderr = devnull
+            sys.__stdout__ = devnull
+            sys.__stderr__ = devnull
+            ctypes.windll.kernel32.FreeConsole()
+        except Exception as e:
+            print(f'脱离控制台失败：{e}', file=sys.stderr)
 
     @staticmethod
     def _elevated_command() -> list[str]:
@@ -150,7 +183,7 @@ class ScriptChainerLauncher(ExeLauncher):
 
     def run_gui_mode(self) -> None:
         """启动新版 Web GUI（FastAPI + React + pywebview）。"""
-        self._hide_console()
+        self._detach_console()
 
         from script_chainer.webui.app import run_webui
         sys.exit(run_webui())
@@ -203,7 +236,46 @@ class ScriptChainerLauncher(ExeLauncher):
         state_text = "开启" if enabled else "关闭"
         print(f"开机自启已{state_text}（config/run.yml: autostart_enabled: {enabled}）")
         if enabled:
-            print("提示：常驻调度与脚本链均以当前用户权限运行，开机自启无需 UAC 确认")
+            print("提示：常驻调度以当前用户权限运行，开机自启无需 UAC 确认")
+        sys.exit(0)
+
+    def apply_runner_task_setting(self, value: str) -> None:
+        """注册/删除「以最高权限运行脚本链」的计划任务。
+
+        注册 HighestAvailable 任务需要管理员权限，所以首次会弹一次 UAC；
+        之后由常驻调度触发时不再弹窗，脚本链始终以管理员权限运行。
+        """
+        from script_chainer.services.elevated_runner import (
+            register_task,
+            task_registered,
+            unregister_task,
+        )
+
+        if sys.platform != 'win32':
+            print("错误：计划任务提权仅支持 Windows")
+            sys.exit(1)
+
+        if value == 'off':
+            error = unregister_task()
+            if error is not None:
+                print(f"错误：{error}")
+                sys.exit(1)
+            print("已删除计划任务，脚本链将以普通权限运行")
+            sys.exit(0)
+
+        if task_registered():
+            print("计划任务已存在，无需重复注册")
+            sys.exit(0)
+
+        if not pyuac.isUserAdmin():
+            # 提权后重新执行本命令，子进程会走到下面的注册分支
+            self.elevate(wait=True)
+
+        error = register_task()
+        if error is not None:
+            print(f"错误：{error}")
+            sys.exit(1)
+        print("已注册计划任务：脚本链将以管理员权限运行，后续触发不再弹 UAC")
         sys.exit(0)
 
     def main(self, args) -> None:
@@ -213,6 +285,15 @@ class ScriptChainerLauncher(ExeLauncher):
 
         if args.autostart is not None:
             self.apply_autostart_setting(args.autostart)
+
+        if args.register_runner_task is not None:
+            self.apply_runner_task_setting(args.register_runner_task)
+
+        if args.elevated_runner:
+            # 计划任务拉起本进程执行脚本链：先脱离控制台，避免任务窗口闪现
+            self._detach_console()
+            from script_chainer.services.elevated_runner import execute_pending_request
+            sys.exit(execute_pending_request())
 
         if args.replay is not None:
             self.run_replay_mode()
@@ -229,7 +310,8 @@ class ScriptChainerLauncher(ExeLauncher):
             from script_chainer.config.run_config import RunConfig
             elevate_scripts = RunConfig().elevate_scripts
 
-        if args.onedragon and elevate_scripts and not pyuac.isUserAdmin():
+        if args.onedragon and elevate_scripts and not args.no_elevate \
+                and not pyuac.isUserAdmin():
             # UAC 被取消时 ShellExecuteEx 会同步抛错，统一转为退出码 6，
             # 避免父进程在什么都没启动的情况下报成功。
             # one_shot 必须等待，子进程的真实退出码才能传回常驻调度。
@@ -239,6 +321,9 @@ class ScriptChainerLauncher(ExeLauncher):
             from script_chainer.win_exe.scheduler_daemon import run_daemon, run_plan_cli
 
             if args.daemon:
+                # 常驻调度由开机自启拉起时自带控制台；先隐藏，否则关闭控制台会
+                # 直接终止 daemon，连带托盘一起消失。
+                self._detach_console()
                 sys.exit(run_daemon(wait=args.wait, fail_fast=args.fail_fast))
             sys.exit(run_plan_cli(
                 ignore_window=args.run_now,
