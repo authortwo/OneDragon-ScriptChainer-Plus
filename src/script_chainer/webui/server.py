@@ -291,22 +291,62 @@ def run_config_payload() -> dict:
     }
 
 
+def _report_sort_key(report: dict) -> str:
+    """报告排序键：优先用结束时间，其次开始时间。"""
+    return str(report.get('ended_at') or report.get('started_at') or '')
+
+
+def _recent_reports() -> list[tuple[dict, Path]]:
+    """收集所有可用的运行报告及其来源文件，按时间从新到旧排序。
+
+    报告有两个来源，必须都看：
+    - ``last-report.json``：GUI 手动运行脚本链时写入；
+    - ``last-plan.json``：常驻调度跑完整条计划时写入（``chains[*].report``）。
+      定时调度走提权计划任务，不会写 ``last-report.json``，只看后者会一直
+      显示上一次手动运行的旧报告。
+    """
+    state_dir = _state_dir()
+    reports: list[tuple[dict, Path]] = []
+
+    single = state_dir / 'last-report.json'
+    if single.exists():
+        try:
+            data = json.loads(single.read_text(encoding='utf-8'))
+            if isinstance(data, dict) and _report_sort_key(data):
+                reports.append((data, single))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    plan = state_dir / 'last-plan.json'
+    if plan.exists():
+        try:
+            data = json.loads(plan.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                for chain in data.get('chains') or []:
+                    if not isinstance(chain, dict):
+                        continue
+                    item = chain.get('report')
+                    if isinstance(item, dict) and _report_sort_key(item):
+                        reports.append((item, plan))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    reports.sort(key=lambda pair: _report_sort_key(pair[0]), reverse=True)
+    return reports
+
+
 def _report_status_today(today: datetime.date) -> tuple[str, str] | None:
     """读最近一次运行报告，结束于今天时返回 (状态, 链名)。
 
-    仅用于展示兜底：GUI 手动运行不写 daily_run.yml，但脚本运行器结束时
-    会写 config/state/last-report.json，可据此反映今天确实跑过。
+    仅用于展示兜底：GUI 手动运行不写 daily_run.yml，脚本运行器结束时
+    会写 config/state/last-report.json；定时调度则写 last-plan.json。
+    两个来源都看，才能反映「今天确实跑过」。
     """
-    report_path = _state_dir() / 'last-report.json'
-    if not report_path.exists():
+    candidates = _recent_reports()
+    if not candidates:
         return None
-    try:
-        report = json.loads(report_path.read_text(encoding='utf-8'))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(report, dict):
-        return None
-    ended_at = str(report.get('ended_at') or report.get('started_at') or '')
+    report = candidates[0][0]
+    ended_at = _report_sort_key(report)
     if not ended_at.startswith(today.isoformat()):
         return None
     try:
@@ -595,29 +635,40 @@ def _options_payload() -> dict:
 
 
 def latest_report() -> dict:
-    """最近一次运行报告。"""
-    report_path = _state_dir() / 'last-report.json'
+    """最近一次运行报告。
+
+    定时调度只写 ``last-plan.json``，GUI 手动运行只写 ``last-report.json``，
+    这里统一取两者中结束时间最新的那份，避免界面一直显示上一次手动运行的旧报告。
+    """
     text_path = _state_dir() / 'last-report.txt'
-    report: dict | None = None
-    if report_path.exists():
-        try:
-            report = json.loads(report_path.read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError):
-            report = None
     text = ''
     if text_path.exists():
         try:
             text = text_path.read_text(encoding='utf-8')
         except OSError:
             text = ''
+
+    candidates = _recent_reports()
+    if not candidates:
+        return {
+            'report': None,
+            'text': text,
+            'path': str(_state_dir() / 'last-report.json'),
+            'updated_at': None,
+        }
+
+    report, source_path = candidates[0]
+    try:
+        updated_at = datetime.datetime.fromtimestamp(
+            source_path.stat().st_mtime,
+        ).strftime('%Y-%m-%d %H:%M:%S')
+    except OSError:
+        updated_at = None
     return {
         'report': report,
         'text': text,
-        'path': str(report_path),
-        'updated_at': (
-            datetime.datetime.fromtimestamp(report_path.stat().st_mtime).strftime('%Y-%m-%d %H:%M:%S')
-            if report_path.exists() else None
-        ),
+        'path': str(source_path),
+        'updated_at': updated_at,
     }
 
 
