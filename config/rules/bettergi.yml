@@ -296,6 +296,14 @@ rules:
     hits: 32
     hint: 出战角色栏未识别到文字，属战斗中的识别抖动；高频连续出现时由 stall 兜底。
 
+  - id: leylin.resin-exhausted
+    name: 树脂耗尽正常结束
+    level: ignore
+    action: continue
+    match: '树脂耗尽，任务结束'
+    hits: 2
+    hint: 自动地脉花在树脂耗尽时会带「执行失败」前缀输出，但属于正常收尾，不计任务失败。
+
 # 注：BetterGI 的级别在每条记录的头部（[DBG]/[INF]/[ERR]），消息体内不含级别前缀，
 #     因此这里不设「匹配 DBG」的规则 —— 靠级别过滤即可。stall.ignore_pattern 保留
 #     ^\[DBG\] 是为了兼容脚本 stdout 自带级别前缀的情况。
