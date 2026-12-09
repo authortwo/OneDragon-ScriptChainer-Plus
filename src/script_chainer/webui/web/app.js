@@ -55,6 +55,8 @@ const SCRIPT_DEFAULTS = {
   kill_script_after_done: true, kill_game_after_done: true, kill_process_tree: true,
   script_arguments: '', notify_start: true, notify_done: true, notify_log_interval: 0,
   enabled: true, attach_direction: '', no_log_timeout_seconds: 300, no_log_max_retries: 3,
+  activity_probe_paths: [], activity_probe_grace_times: 3,
+  activity_probe_progress_patterns: [], activity_probe_max_silence_seconds: 1800,
   fail_fast: {}, stall: {}, loop: {},
 };
 
@@ -731,6 +733,9 @@ function ChainsPage({ data, refresh, notify }) {
                                   <span title="脚本跑满该时长后强制结束">超时 ${formatSpan(script.run_timeout_seconds)}</span>
                                   <span title="超过该时长没有新日志视为卡死">无日志 ${formatSpan(script.no_log_timeout_seconds)}</span>
                                   <span title="疑似卡死后自动重启脚本的次数">卡死重试 ${Number(script.no_log_max_retries) || 0} 次</span>
+                                  ${(script.activity_probe_paths || []).length
+                                    ? html`<span title=${`stdout 静默但探针日志仍在更新时视为正常：\n${script.activity_probe_paths.join('\n')}`}>活跃探针 ${script.activity_probe_paths.length} 个</span>`
+                                    : null}
                                   ${(script.done_patterns || []).length
                                     ? html`<span title=${`命中任一完成标志即判定完成，不必等进程退出：\n${script.done_patterns.join('\n')}`}>完成标志 ${script.done_patterns.length} 条</span>`
                                     : null}
@@ -1012,6 +1017,35 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
             <input class="input" type="number" value=${script.no_log_max_retries} onInput=${(e) => onChange({ no_log_max_retries: Number(e.target.value) })} />
           <//>
         </div>
+
+        <${Field}
+          label="活跃度探针文件"
+          hint="每行一个日志路径（相对脚本目录或用绝对路径，支持通配符）。stdout 静默但这些文件仍在更新时，视为脚本正常，避免 MaaFramework 等把日志写文件的脚本被误判卡死"
+        >
+          <textarea
+            class="input mono"
+            rows="3"
+            placeholder="debug/maafw.log"
+            value=${(script.activity_probe_paths || []).join('\n')}
+            onInput=${(e) => onChange({
+              activity_probe_paths: e.target.value.split('\n').map((item) => item.trim()).filter(Boolean),
+            })}
+          ></textarea>
+        <//>
+        <${Field} label="探针推进标志" hint="探针日志里代表脚本仍在推进的正则，如 Node.Action.Succeeded。配置后必须定期出现才算活跃，留空则只看文件是否在增长">
+          <textarea
+            class="input mono"
+            rows="2"
+            placeholder="Node.Action.Succeeded"
+            value=${(script.activity_probe_progress_patterns || []).join('\n')}
+            onInput=${(e) => onChange({
+              activity_probe_progress_patterns: e.target.value.split('\n').map((item) => item.trim()).filter(Boolean),
+            })}
+          ></textarea>
+        <//>
+        <${Field} label="探针绝对静默上限（秒）" hint="stdout 持续静默超过该时长即判卡死，无论探针是否仍在写（防止识别失败循环刷日志被无限放过）">
+          <input class="input" type="number" value=${script.activity_probe_max_silence_seconds ?? 1800} onInput=${(e) => onChange({ activity_probe_max_silence_seconds: Number(e.target.value) })} />
+        <//>
 
         <div style=${{ borderTop: '1px solid var(--line)', paddingTop: '4px' }}>
           <${ToggleRow} title="启动时通知" on=${!!script.notify_start} onChange=${(value) => onChange({ notify_start: value })} />

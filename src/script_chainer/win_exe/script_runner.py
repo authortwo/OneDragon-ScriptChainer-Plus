@@ -1,6 +1,7 @@
 import argparse
 import atexit
 import datetime
+import glob
 import os
 import re
 import shlex
@@ -144,6 +145,18 @@ class _RunMonitorState:
     """首次发现「脚本进程消失且接不上实际进程」的时刻，用于卡住宽限期。"""
     output_lines: int = 0
     """脚本输出的非空行数，用于区分「真跑过」和「启动器刚起来就退出」。"""
+    probe_signatures: dict = field(default_factory=dict)
+    """活跃度探针上一次的 (mtime, size) 签名，键为解析后的路径。"""
+    probe_refresh_time: float | None = None
+    """最近一次观察到任一探针文件更新的时刻。"""
+    probe_granted: int = 0
+    """已因探针活跃而宽限静默超时的次数（仅用于展示）。"""
+    probe_progress_patterns: list = field(default_factory=list)
+    """编译后的探针推进标志正则，首次使用时懒加载。"""
+    probe_progress_seen_time: float | None = None
+    """最近一次在探针日志里观察到推进标志的时刻。"""
+    probe_silence_started: float | None = None
+    """当前 stdout 静默区间（含多次宽限）的起点，用于绝对上限判定。"""
 
 
 class _TeeWriter:
@@ -436,6 +449,8 @@ def _make_stdout_callback(
             if text.strip():
                 state.last_log_time = time.time()
                 state.output_lines += 1
+                # 真实 stdout 恢复：结束当前静默区间，供绝对上限重新计时
+                state.probe_silence_started = None
             if not state.first_error and _looks_like_error_line(text):
                 state.first_error = text.strip()[:300]
             if not state.done_matched:
@@ -447,6 +462,137 @@ def _make_stdout_callback(
             rules.feed(text)
 
     return _on_stdout
+
+
+def _resolve_probe_paths(script_config: ScriptConfig) -> list[str]:
+    """解析活跃度探针路径：相对路径按脚本所在目录，支持通配符。
+
+    - 绝对路径原样使用
+    - 相对路径相对脚本文件所在目录解析（如 ``debug/maafw.log``）
+    - 返回的是 glob 模式字符串，具体匹配交给 :func:`glob.glob`
+    """
+    script_path = script_config.script_path or ''
+    base_dir = str(Path(script_path).parent) if script_path else ''
+    patterns: list[str] = []
+    for raw in script_config.activity_probe_paths:
+        path = Path(raw)
+        if path.is_absolute():
+            patterns.append(raw)
+        elif base_dir:
+            patterns.append(str(Path(base_dir) / raw))
+        else:
+            patterns.append(raw)
+    return patterns
+
+
+def _get_progress_patterns(script_config: ScriptConfig, state: _RunMonitorState) -> list:
+    """懒加载并缓存探针推进标志的正则列表（非法表达式忽略）。"""
+    if not script_config.activity_probe_progress_patterns:
+        return []
+    if not state.probe_progress_patterns:
+        compiled: list = []
+        for raw in script_config.activity_probe_progress_patterns:
+            try:
+                compiled.append(re.compile(raw))
+            except re.error as e:
+                log.warning('探针推进标志正则无效，已忽略: %s (%s)', raw, e)
+        state.probe_progress_patterns = compiled
+    return state.probe_progress_patterns
+
+
+def _scan_probe_progress(
+    script_config: ScriptConfig,
+    state: _RunMonitorState,
+    path: str,
+    previous_size: int,
+    current_size: int,
+    now: float,
+) -> None:
+    """读取探针文件新增字节，若出现推进标志则记录时间。
+
+    只读取 [previous_size, current_size) 区间，避免反复扫描整个大日志；
+    文件被截断/轮转导致 current_size < previous_size 时从头读。读取失败时
+    静默跳过，不影响活跃度判据的其它分支。
+    """
+    patterns = _get_progress_patterns(script_config, state)
+    if not patterns or current_size <= 0:
+        return
+    start = min(previous_size, current_size) if current_size >= previous_size else 0
+    if start >= current_size:
+        return
+    try:
+        with open(path, 'rb') as handle:
+            handle.seek(start)
+            chunk = handle.read(current_size - start)
+    except OSError:
+        return
+    text = chunk.decode('utf-8', errors='ignore')
+    if any(regex.search(text) for regex in patterns):
+        state.probe_progress_seen_time = now
+
+
+def refresh_probe_signatures(script_config: ScriptConfig, state: _RunMonitorState, now: float) -> None:
+    """采样一次探针文件：记录 (mtime, size) 变化，并按需扫描推进标志。
+
+    供监控循环每秒调用。未配置推进标志时只读元数据，开销可忽略；配置后
+    仅读取探针文件自上次采样以来的新增字节。
+    """
+    patterns = _resolve_probe_paths(script_config)
+    if not patterns:
+        return
+
+    signatures = state.probe_signatures
+    for pattern in patterns:
+        try:
+            matched = glob.glob(pattern)
+        except (OSError, ValueError):
+            continue
+        for path in matched:
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            signature = (st.st_mtime, st.st_size)
+            previous = signatures.get(path)
+            signatures[path] = signature
+            if previous is not None and previous != signature:
+                state.probe_refresh_time = now
+            if script_config.activity_probe_progress_patterns:
+                _scan_probe_progress(
+                    script_config, state, path,
+                    previous[1] if previous else 0,
+                    st.st_size, now,
+                )
+
+
+def probe_indicates_alive(
+    script_config: ScriptConfig,
+    state: _RunMonitorState,
+    now: float,
+) -> bool:
+    """判断辅助探针能否证明脚本「仍在活跃干活」（而非仅仅在刷日志）。
+
+    基础条件：配置了探针、且最近一次文件更新发生在 stdout 静默开始之后、
+    且更新足够新鲜。若配置了推进标志，还要求近期在探针日志里真正看到过
+    推进标志 —— 这样「识别失败循环刷日志」不会被误当成正常干活。
+
+    未配置或从未观察到更新时返回 False，保持原有静默超时行为不变。
+    """
+    if not script_config.activity_probe_paths:
+        return False
+    refreshed = state.probe_refresh_time
+    last_log = state.last_log_time
+    if refreshed is None or last_log is None:
+        return False
+    # 探针更新必须发生在 stdout 静默之后，才算「stdout 断了但脚本还在干活」
+    if not (refreshed > last_log and now - refreshed <= script_config.no_log_timeout_seconds):
+        return False
+    # 配置推进标志后，必须近期真正看到过推进才算活跃
+    if script_config.activity_probe_progress_patterns:
+        seen = state.probe_progress_seen_time
+        if seen is None or now - seen > script_config.no_log_timeout_seconds:
+            return False
+    return True
 
 
 def _looks_like_error_line(line: str) -> bool:
@@ -614,6 +760,9 @@ def _monitor_script_done(
         is_done: bool = False
         status: str = ''
 
+        # 每秒采样一次辅助日志探针（未配置时为空操作）
+        refresh_probe_signatures(script_config, state, time.time())
+
         # 检查游戏进程状态
         game_current_existed = is_process_existed(script_config.game_process_name)
         game_closed = state.game_ever_existed and not game_current_existed
@@ -776,11 +925,35 @@ def _monitor_script_done(
             and state.last_log_time is not None
             and now - state.last_log_time > no_log_timeout
         ):
-            print_message(
-                f'脚本超过 {no_log_timeout} 秒无日志输出，判定为未响应 {script_config.script_display_name}',
-                level='ERROR',
-            )
-            raise _NoLogTimeoutError()
+            # stdout 静默不等于脚本卡死：MaaFramework 系把日志写在自己的文件里，
+            # stdout 可能长时间无输出。若辅助探针仍在更新（配置了推进标志时还要求
+            # 近期真正看到推进），说明脚本在干活，重置计时继续运行；
+            # 但设绝对静默上限，避免「识别失败循环刷日志」这类真卡死被无限放过。
+            if probe_indicates_alive(script_config, state, now):
+                if state.probe_silence_started is None:
+                    state.probe_silence_started = state.last_log_time
+                max_silence = script_config.activity_probe_max_silence_seconds
+                if now - state.probe_silence_started > max_silence:
+                    print_message(
+                        f'脚本 stdout 静默已超绝对上限 {max_silence} 秒，判定为未响应 '
+                        f'{script_config.script_display_name}',
+                        level='ERROR',
+                    )
+                    raise _NoLogTimeoutError()
+                state.probe_granted += 1
+                state.last_log_time = now
+                elapsed = now - state.probe_silence_started
+                print_message(
+                    f'脚本 stdout 静默但辅助日志持续推进，宽限继续运行 '
+                    f'(累计 {int(elapsed)}/{max_silence} 秒) {script_config.script_display_name}',
+                    level='WARN',
+                )
+            else:
+                print_message(
+                    f'脚本超过 {no_log_timeout} 秒无日志输出，判定为未响应 {script_config.script_display_name}',
+                    level='ERROR',
+                )
+                raise _NoLogTimeoutError()
 
         # 任务级错误 / 打转检查（已过宽限期才终止）
         if rules is not None:

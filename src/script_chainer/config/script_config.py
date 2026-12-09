@@ -179,6 +179,29 @@ class ScriptConfig:
     attach_direction: str = AttachDirection.NONE
     no_log_timeout_seconds: int = DEFAULT_NO_LOG_TIMEOUT_SECONDS
     no_log_max_retries: int = 3
+    activity_probe_paths: list[str] = field(default_factory=list)
+    """辅助活跃度探针文件（相对脚本目录或绝对路径）。
+
+    部分脚本（如 MaaFramework 系）把运行日志写到自己的文件而非 stdout，
+    stdout 静默期间仍可能正常工作。配置这些文件的路径后，无日志超时检查会
+    额外判断「探针文件是否仍在增长」：仍在增长视为脚本活跃，重置静默计时；
+    不再增长才判未响应。支持多行字符串、列表与通配符。
+    """
+    activity_probe_grace_times: int = 3
+    """保留字段，兼容旧配置；新版不再用它做硬上限（见下方 progress / max_silence）。"""
+    activity_probe_progress_patterns: list[str] = field(default_factory=list)
+    """探针日志里的「推进标志」正则：必须定期出现才算脚本在真正干活。
+
+    仅靠文件增长无法区分「正常长任务静默」与「识别失败循环刷日志」。
+    配置推进标志后，只有近期在探针日志里看到这些标志（如 MaaFramework 的
+    ``Node.Action.Succeeded``）才认可脚本活跃。留空则退化为只看文件增长。
+    """
+    activity_probe_max_silence_seconds: int = 1800
+    """探针活跃时允许的最长 stdout 静默秒数（绝对上限，默认 30 分钟）。
+
+    防止脚本真卡死（推进标志长期不出现）被无限宽限；超过上限一律判未响应。
+    必须大于 no_log_timeout_seconds，否则自动抬到 no_log_timeout_seconds。
+    """
     fail_fast: dict = field(default_factory=dict)
     stall: dict = field(default_factory=dict)
     loop: dict = field(default_factory=dict)
@@ -204,6 +227,12 @@ class ScriptConfig:
             retries = 0
         self.no_log_max_retries = max(0, retries)
 
+        try:
+            grace = int(self.activity_probe_grace_times)
+        except (TypeError, ValueError):
+            grace = 3
+        self.activity_probe_grace_times = max(0, grace)
+
         # 完成标志允许写成多行字符串（界面 textarea）或列表，统一成去空白的字符串列表
         if isinstance(self.done_patterns, str):
             raw_patterns: list[str] = self.done_patterns.splitlines()
@@ -212,6 +241,33 @@ class ScriptConfig:
         else:
             raw_patterns = []
         self.done_patterns = [item.strip() for item in raw_patterns if item and item.strip()]
+
+        # 活跃度探针路径同样允许多行字符串，逐行去空白
+        if isinstance(self.activity_probe_paths, str):
+            raw_probes: list[str] = self.activity_probe_paths.splitlines()
+        elif isinstance(self.activity_probe_paths, (list, tuple)):
+            raw_probes = [str(item) for item in self.activity_probe_paths if item is not None]
+        else:
+            raw_probes = []
+        self.activity_probe_paths = [item.strip() for item in raw_probes if item and item.strip()]
+
+        # 推进标志正则允许多行字符串或列表
+        if isinstance(self.activity_probe_progress_patterns, str):
+            raw_progress: list[str] = self.activity_probe_progress_patterns.splitlines()
+        elif isinstance(self.activity_probe_progress_patterns, (list, tuple)):
+            raw_progress = [str(item) for item in self.activity_probe_progress_patterns if item is not None]
+        else:
+            raw_progress = []
+        self.activity_probe_progress_patterns = [
+            item.strip() for item in raw_progress if item and item.strip()
+        ]
+
+        try:
+            max_silence = int(self.activity_probe_max_silence_seconds)
+        except (TypeError, ValueError):
+            max_silence = 1800
+        # 绝对上限必须大于静默判定阈值，否则探针永远来不及介入
+        self.activity_probe_max_silence_seconds = max(max_silence, self.no_log_timeout_seconds)
 
         # 日志规则按字典保存，允许留空表示使用默认行为
         if not isinstance(self.fail_fast, dict):
@@ -227,6 +283,11 @@ class ScriptConfig:
         d.pop('idx', None)
         if not d.get('done_patterns'):
             d.pop('done_patterns', None)
+        if not d.get('activity_probe_paths'):
+            d.pop('activity_probe_paths', None)
+        if not d.get('activity_probe_progress_patterns'):
+            d.pop('activity_probe_progress_patterns', None)
+        d.pop('activity_probe_grace_times', None)  # 兼容字段，不再写入配置
         if not d.get('fail_fast'):
             d.pop('fail_fast', None)
         if not d.get('stall'):
