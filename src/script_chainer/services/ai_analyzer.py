@@ -261,12 +261,13 @@ def call_chat(
     choices = data.get('choices') or []
     if not choices:
         raise AIAnalysisError(f'接口没有返回 choices：{_short(json.dumps(data, ensure_ascii=False))}')
-    content = (choices[0].get('message') or {}).get('content') or ''
+    first_choice = choices[0] or {}
+    content = (first_choice.get('message') or {}).get('content') or ''
     if not str(content).strip():
         raise AIAnalysisError('模型返回了空内容，检查模型名是否正确')
 
     usage = data.get('usage') or {}
-    finish_reason = str(choice.get('finish_reason') or '')
+    finish_reason = str(first_choice.get('finish_reason') or '')
     return {
         'content': str(content),
         'model': str(data.get('model') or config.model),

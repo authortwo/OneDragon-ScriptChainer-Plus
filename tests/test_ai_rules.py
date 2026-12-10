@@ -397,5 +397,30 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
 
 
+class CallChatTests(unittest.TestCase):
+    """call_chat 不应依赖打桩才成立；用假 requests.post 守住返回结构。"""
+
+    def test_finish_reason_and_truncated(self):
+        class _Resp:
+            status_code = 200
+            text = '{}'
+
+            def json(self):
+                return {
+                    'choices': [{'finish_reason': 'length',
+                                 'message': {'content': '{"rules": []}'}}],
+                    'usage': {'prompt_tokens': 1, 'completion_tokens': 2, 'total_tokens': 3},
+                }
+
+        import types
+
+        cfg = _FakeConfig()
+        fake_requests = types.SimpleNamespace(post=mock.Mock(return_value=_Resp()))
+        with mock.patch.dict(sys.modules, {'requests': fake_requests}):
+            result = ai_analyzer.call_chat(cfg, [{'role': 'user', 'content': 'hi'}])
+        self.assertEqual(result['finish_reason'], 'length')
+        self.assertTrue(result['truncated'])
+
+
 if __name__ == '__main__':
     unittest.main()
