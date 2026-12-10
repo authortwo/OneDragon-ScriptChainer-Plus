@@ -57,6 +57,8 @@ const SCRIPT_DEFAULTS = {
   enabled: true, attach_direction: '', no_log_timeout_seconds: 300, no_log_max_retries: 3,
   activity_probe_paths: [], activity_probe_grace_times: 3,
   activity_probe_progress_patterns: [], activity_probe_max_silence_seconds: 1800,
+  activity_probe_loop_node_pattern: '', activity_probe_loop_window_seconds: 120,
+  activity_probe_loop_max_distinct_nodes: 2, activity_probe_loop_min_hits: 30,
   fail_fast: {}, stall: {}, loop: {},
 };
 
@@ -1046,6 +1048,20 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
         <${Field} label="探针绝对静默上限（秒）" hint="stdout 持续静默超过该时长即判卡死，无论探针是否仍在写（防止识别失败循环刷日志被无限放过）">
           <input class="input" type="number" value=${script.activity_probe_max_silence_seconds ?? 1800} onInput=${(e) => onChange({ activity_probe_max_silence_seconds: Number(e.target.value) })} />
         <//>
+        <${Field} label="原地循环节点名正则" hint="从推进标志日志行提取节点名的正则，需带一个捕获组，如 \"name\":\"([^\"]+)\"。留空不检测假活跃">
+          <input class="input mono" type="text" placeholder="\"name\":\"([^\"]+)\"" value=${script.activity_probe_loop_node_pattern || ''} onInput=${(e) => onChange({ activity_probe_loop_node_pattern: e.target.value.trim() })} />
+        <//>
+        <${Field} label="原地循环检测窗口（秒）" hint="窗口内只在少数几个节点反复推进即判假活跃">
+          <input class="input" type="number" value=${script.activity_probe_loop_window_seconds ?? 120} onInput=${(e) => onChange({ activity_probe_loop_window_seconds: Number(e.target.value) })} />
+        <//>
+        <${Field} label="原地循环判定阈值" hint="窗口内不同节点数不超过此值、且命中次数达标即判假活跃">
+          <div class="row" style=${{ gap: '8px' }}>
+            <span class="small muted">不同节点 ≤</span>
+            <input class="input" type="number" value=${script.activity_probe_loop_max_distinct_nodes ?? 2} onInput=${(e) => onChange({ activity_probe_loop_max_distinct_nodes: Number(e.target.value) })} />
+            <span class="small muted">命中次数 ≥</span>
+            <input class="input" type="number" value=${script.activity_probe_loop_min_hits ?? 30} onInput=${(e) => onChange({ activity_probe_loop_min_hits: Number(e.target.value) })} />
+          </div>
+        <//>
 
         <div style=${{ borderTop: '1px solid var(--line)', paddingTop: '4px' }}>
           <${ToggleRow} title="启动时通知" on=${!!script.notify_start} onChange=${(value) => onChange({ notify_start: value })} />
@@ -1496,6 +1512,7 @@ const END_REASON_LABEL = {
   check_done: '进程关闭',
   done_pattern: '命中完成标志',
   no_log: '无日志超时',
+  probe_loop: '假活跃原地循环',
   timeout: '运行超时',
   deadline: '到达截止时间',
   crash: '崩溃',

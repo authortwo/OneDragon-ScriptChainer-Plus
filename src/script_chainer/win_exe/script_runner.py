@@ -157,6 +157,10 @@ class _RunMonitorState:
     """最近一次在探针日志里观察到推进标志的时刻。"""
     probe_silence_started: float | None = None
     """当前 stdout 静默区间（含多次宽限）的起点，用于绝对上限判定。"""
+    probe_loop_node_pattern = None
+    """编译后的原地循环节点名正则（带捕获组），懒加载。"""
+    probe_loop_events: list = field(default_factory=list)
+    """原地循环滑动窗口内的 (时间, 节点名) 事件。"""
 
 
 class _TeeWriter:
@@ -500,6 +504,22 @@ def _get_progress_patterns(script_config: ScriptConfig, state: _RunMonitorState)
     return state.probe_progress_patterns
 
 
+def _get_loop_node_pattern(script_config: ScriptConfig, state: _RunMonitorState):
+    """懒加载并编译原地循环的节点名正则（要求至少一个捕获组）。"""
+    raw = script_config.activity_probe_loop_node_pattern
+    if not raw:
+        return None
+    if state.probe_loop_node_pattern is not None:
+        return state.probe_loop_node_pattern
+    try:
+        compiled = re.compile(raw)
+    except re.error as e:
+        log.warning('原地循环节点名正则无效，已忽略: %s (%s)', raw, e)
+        compiled = False
+    state.probe_loop_node_pattern = compiled
+    return compiled if compiled else None
+
+
 def _scan_probe_progress(
     script_config: ScriptConfig,
     state: _RunMonitorState,
@@ -513,6 +533,9 @@ def _scan_probe_progress(
     只读取 [previous_size, current_size) 区间，避免反复扫描整个大日志；
     文件被截断/轮转导致 current_size < previous_size 时从头读。读取失败时
     静默跳过，不影响活跃度判据的其它分支。
+
+    若配置了节点名正则，同时把命中推进标志的 (时间, 节点名) 写入滑动窗口，
+    供原地循环检测使用。节点名从匹配行的捕获组中提取。
     """
     patterns = _get_progress_patterns(script_config, state)
     if not patterns or current_size <= 0:
@@ -527,7 +550,24 @@ def _scan_probe_progress(
     except OSError:
         return
     text = chunk.decode('utf-8', errors='ignore')
-    if any(regex.search(text) for regex in patterns):
+
+    node_pattern = _get_loop_node_pattern(script_config, state)
+    matched_line = False
+    for line in text.splitlines():
+        if not any(regex.search(line) for regex in patterns):
+            continue
+        matched_line = True
+        if node_pattern is None:
+            continue
+        m = node_pattern.search(line)
+        if m is None:
+            continue
+        node = (m.group(1) if m.groups() else m.group(0)).strip()
+        if not node:
+            continue
+        state.probe_loop_events.append((now, node))
+
+    if matched_line:
         state.probe_progress_seen_time = now
 
 
@@ -593,6 +633,45 @@ def probe_indicates_alive(
         if seen is None or now - seen > script_config.no_log_timeout_seconds:
             return False
     return True
+
+
+def probe_loop_detected(
+    script_config: ScriptConfig,
+    state: _RunMonitorState,
+    now: float,
+) -> str:
+    """检测辅助日志是否陷入「假活跃」的原地循环。
+
+    正常运行时，探针推进标志会覆盖多个不同节点（长时间任务每分钟几十种）；
+    若某段窗口内命中数足够多、却几乎只在一个节点上反复成功，说明脚本卡在
+    原地循环刷日志（如反复点击同一个按钮），并没有真正推进任务。
+
+    Returns:
+        循环节点的名称（判为假活跃）；未检测到时返回空字符串。
+    """
+    pattern = script_config.activity_probe_loop_node_pattern
+    if not pattern:
+        return ''
+    if not script_config.activity_probe_progress_patterns:
+        return ''
+
+    window = script_config.activity_probe_loop_window_seconds
+    events = state.probe_loop_events
+    # 只保留窗口内的事件
+    cutoff = now - window
+    while events and events[0][0] < cutoff:
+        events.pop(0)
+    if len(events) < script_config.activity_probe_loop_min_hits:
+        return ''
+
+    nodes = {node for _, node in events}
+    if len(nodes) > script_config.activity_probe_loop_max_distinct_nodes:
+        return ''
+    # 命中数足够多且节点高度集中，判为原地循环；返回出现次数最多的节点名
+    counts: dict[str, int] = {}
+    for _, node in events:
+        counts[node] = counts.get(node, 0) + 1
+    return max(counts, key=counts.get)
 
 
 def _looks_like_error_line(line: str) -> bool:
@@ -915,6 +994,22 @@ def _monitor_script_done(
                 level='ERROR',
             )
             raise _DeadlineReachedError()
+
+        # 假活跃检测：探针日志虽在刷新，但窗口内几乎只在同一个节点反复成功，
+        # 属于原地循环刷日志（并未真正推进），应尽早判失败而不是耗尽全局时间。
+        loop_node = probe_loop_detected(script_config, state, now)
+        if loop_node:
+            window = script_config.activity_probe_loop_window_seconds
+            summary = (
+                f'探针日志原地循环：{window} 秒内仅在节点「{loop_node}」'
+                f'反复推进 {len(state.probe_loop_events)} 次，判定脚本假活跃'
+            )
+            print_message(
+                f'脚本命中规则 probe_loop，判定为失败 '
+                f'{script_config.script_display_name}：{summary}',
+                level='ERROR',
+            )
+            raise _RuleViolationError('probe_loop', summary)
 
         # 静默超时检查（无日志输出超时，触发重启）
         # 回绑后目标进程不是本进程启动的，stdout 管道没有接上，收不到任何

@@ -11,6 +11,15 @@ from script_chainer.utils.process_name_utils import (
     process_name_equals,
 )
 
+def _positive_int(value: object, default: int) -> int:
+    """将配置值规整为正整数，非法或 <=0 时回落到默认值。"""
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        return default
+    return result if result > 0 else default
+
+
 DEFAULT_NO_LOG_TIMEOUT_SECONDS = 300
 """无日志输出超时的默认判定时长（秒）。
 
@@ -202,6 +211,19 @@ class ScriptConfig:
     防止脚本真卡死（推进标志长期不出现）被无限宽限；超过上限一律判未响应。
     必须大于 no_log_timeout_seconds，否则自动抬到 no_log_timeout_seconds。
     """
+    activity_probe_loop_node_pattern: str = ''
+    """从推进标志日志行里提取「节点名」的正则，带一个捕获组。
+
+    用于识别「假活跃」：同一节点在窗口内高频重复、且几乎没有其它节点，
+    说明脚本在原地循环（如 MaaFramework 反复点击同一个按钮），并非真正推进。
+    留空表示不做原地循环检测。例：``"name":"([^"]+)"`` 可提取 MAA 日志节点名。
+    """
+    activity_probe_loop_window_seconds: int = 120
+    """原地循环检测的时间窗口（秒），默认 120 秒。"""
+    activity_probe_loop_max_distinct_nodes: int = 2
+    """窗口内不同节点数不超过该值且命中足够多时，判为原地循环（默认 2）。"""
+    activity_probe_loop_min_hits: int = 30
+    """窗口内推进标志命中数至少达到该值才考虑原地循环（默认 30），避免样本过少误判。"""
     fail_fast: dict = field(default_factory=dict)
     stall: dict = field(default_factory=dict)
     loop: dict = field(default_factory=dict)
@@ -269,6 +291,20 @@ class ScriptConfig:
         # 绝对上限必须大于静默判定阈值，否则探针永远来不及介入
         self.activity_probe_max_silence_seconds = max(max_silence, self.no_log_timeout_seconds)
 
+        self.activity_probe_loop_node_pattern = str(
+            self.activity_probe_loop_node_pattern or ''
+        ).strip()
+
+        self.activity_probe_loop_window_seconds = _positive_int(
+            self.activity_probe_loop_window_seconds, 120
+        )
+        self.activity_probe_loop_max_distinct_nodes = _positive_int(
+            self.activity_probe_loop_max_distinct_nodes, 2
+        )
+        self.activity_probe_loop_min_hits = _positive_int(
+            self.activity_probe_loop_min_hits, 30
+        )
+
         # 日志规则按字典保存，允许留空表示使用默认行为
         if not isinstance(self.fail_fast, dict):
             self.fail_fast = {}
@@ -287,6 +323,8 @@ class ScriptConfig:
             d.pop('activity_probe_paths', None)
         if not d.get('activity_probe_progress_patterns'):
             d.pop('activity_probe_progress_patterns', None)
+        if not d.get('activity_probe_loop_node_pattern'):
+            d.pop('activity_probe_loop_node_pattern', None)
         d.pop('activity_probe_grace_times', None)  # 兼容字段，不再写入配置
         if not d.get('fail_fast'):
             d.pop('fail_fast', None)

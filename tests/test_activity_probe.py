@@ -11,9 +11,11 @@ from script_chainer.services import run_verdict
 from script_chainer.win_exe import script_runner
 from script_chainer.win_exe.script_runner import (
     _NoLogTimeoutError,
+    _RuleViolationError,
     _RunMonitorState,
     _resolve_probe_paths,
     probe_indicates_alive,
+    probe_loop_detected,
     refresh_probe_signatures,
 )
 
@@ -241,6 +243,131 @@ class MonitorGraceTest(unittest.TestCase):
                 unittest.mock.patch.object(script_runner, 'refresh_probe_signatures'), \
                 unittest.mock.patch.object(script_runner.time, 'time', side_effect=lambda: next(times, 20000.0)):
             return script_runner._monitor_script_done(config, state, _FakeProcessManager())
+
+
+class ProbeLoopTest(unittest.TestCase):
+    """假活跃：探针日志在同一节点反复刷推进标志。"""
+
+    @staticmethod
+    def _loop_config(**kwargs):
+        return ScriptConfig(
+            display_name='bbb',
+            check_done='game_or_script_closed',
+            game_process_name='BH3.exe',
+            activity_probe_paths=['maafw.log'],
+            activity_probe_progress_patterns=['Node.Action.Succeeded'],
+            activity_probe_loop_node_pattern=r'"name":"([^"]+)"',
+            activity_probe_loop_window_seconds=120,
+            activity_probe_loop_max_distinct_nodes=2,
+            activity_probe_loop_min_hits=30,
+            no_log_timeout_seconds=60,
+            **kwargs,
+        )
+
+    def test_node_pattern_config_normalized(self):
+        cfg = ScriptConfig(activity_probe_loop_node_pattern='  "name":"([^"]+)"  ',
+                           activity_probe_loop_window_seconds=0,
+                           activity_probe_loop_max_distinct_nodes=-1,
+                           activity_probe_loop_min_hits='bad')
+        self.assertEqual(cfg.activity_probe_loop_node_pattern, '"name":"([^"]+)"')
+        self.assertEqual(cfg.activity_probe_loop_window_seconds, 120)
+        self.assertEqual(cfg.activity_probe_loop_max_distinct_nodes, 2)
+        self.assertEqual(cfg.activity_probe_loop_min_hits, 30)
+
+    def test_to_dict_loop_fields(self):
+        self.assertNotIn('activity_probe_loop_node_pattern', ScriptConfig().to_dict())
+        d = self._loop_config().to_dict()
+        self.assertEqual(d['activity_probe_loop_node_pattern'], '"name":"([^"]+)"')
+        self.assertEqual(d['activity_probe_loop_window_seconds'], 120)
+        self.assertEqual(d['activity_probe_loop_max_distinct_nodes'], 2)
+        self.assertEqual(d['activity_probe_loop_min_hits'], 30)
+
+    def test_no_pattern_disables_detection(self):
+        cfg = ScriptConfig(
+            activity_probe_paths=['x.log'],
+            activity_probe_progress_patterns=['Node.Action.Succeeded'],
+        )
+        state = _RunMonitorState(
+            probe_loop_events=[(t, '同一节点') for t in range(100, 200)],
+        )
+        self.assertEqual(probe_loop_detected(cfg, state, 200.0), '')
+
+    def test_single_node_many_hits_detected(self):
+        cfg = self._loop_config()
+        state = _RunMonitorState(
+            probe_loop_events=[(100.0 + i * 0.5, '家园远征-点击取出体力') for i in range(60)],
+        )
+        self.assertEqual(probe_loop_detected(cfg, state, 200.0), '家园远征-点击取出体力')
+
+    def test_many_nodes_not_detected(self):
+        """正常任务：窗口内命中多但节点多样，不判循环。"""
+        cfg = self._loop_config()
+        state = _RunMonitorState(
+            probe_loop_events=[
+                (100.0 + i * 0.5, f'节点{i % 20}') for i in range(60)
+            ],
+        )
+        self.assertEqual(probe_loop_detected(cfg, state, 200.0), '')
+
+    def test_window_expires_old_events(self):
+        cfg = self._loop_config()
+        cfg.activity_probe_loop_window_seconds = 60
+        state = _RunMonitorState(
+            probe_loop_events=[(10.0 + i, '旧节点') for i in range(40)],
+        )
+        # now=200，窗口 60 秒 → 旧事件全部过期，窗口内为空
+        self.assertEqual(probe_loop_detected(cfg, state, 200.0), '')
+        self.assertEqual(state.probe_loop_events, [])
+
+    def test_below_min_hits_not_detected(self):
+        cfg = self._loop_config()
+        cfg.activity_probe_loop_min_hits = 30
+        state = _RunMonitorState(
+            probe_loop_events=[(190.0 + i, '同一节点') for i in range(10)],
+        )
+        self.assertEqual(probe_loop_detected(cfg, state, 200.0), '')
+
+    def test_scan_collects_node_names_from_new_bytes(self):
+        """增量扫描时提取推进标志行的节点名，写入滑动窗口。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'maafw.log')
+            cfg = self._loop_config()
+            cfg.script_path = os.path.join(tmp, 'mab.exe')
+            state = _RunMonitorState()
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write('[msg=Node.Recognition.Failed] [details={"name":"其他"}]\n')
+            refresh_probe_signatures(cfg, state, 100.0)
+            self.assertEqual(state.probe_loop_events, [])
+
+            with open(path, 'a', encoding='utf-8') as f:
+                for _ in range(35):
+                    f.write(
+                        '[msg=Node.Action.Succeeded] '
+                        '[details={"name":"家园远征-点击取出体力"}]\n'
+                    )
+            refresh_probe_signatures(cfg, state, 101.0)
+            self.assertEqual(len(state.probe_loop_events), 35)
+            self.assertEqual(
+                probe_loop_detected(cfg, state, 101.0), '家园远征-点击取出体力'
+            )
+
+    def test_monitor_raises_on_fake_activity(self):
+        """监控循环发现假活跃时抛规则异常，尽早失败而不是耗尽截止时间。"""
+        cfg = self._loop_config()
+        state = _RunMonitorState(
+            script_ever_existed=True, game_ever_existed=True,
+            last_log_time=699.0, probe_refresh_time=990.0,
+            probe_loop_events=[(980.0 + i * 0.3, '家园远征-点击取出体力') for i in range(60)],
+        )
+        times = iter([1000.0] * 10 + [20000.0] * 20)
+        with unittest.mock.patch.object(script_runner, 'is_process_existed', return_value=True), \
+                unittest.mock.patch.object(script_runner, 'print_message'), \
+                unittest.mock.patch.object(script_runner, 'refresh_probe_signatures'), \
+                unittest.mock.patch.object(script_runner.time, 'time', side_effect=lambda: next(times, 20000.0)):
+            with self.assertRaises(_RuleViolationError) as ctx:
+                script_runner._monitor_script_done(cfg, state, _FakeProcessManager())
+        self.assertEqual(ctx.exception.reason, 'probe_loop')
+        self.assertIn('家园远征-点击取出体力', ctx.exception.summary)
 
 
 class _FakeProcessManager:
