@@ -2673,6 +2673,7 @@ function AIPage({ notify }) {
   const [testResult, setTestResult] = useState(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [result, setResult] = useState(null);
+  const [analyzeError, setAnalyzeError] = useState('');
   const [selected, setSelected] = useState({});
   const [applying, setApplying] = useState(false);
 
@@ -2715,7 +2716,7 @@ function AIPage({ notify }) {
         enabled: !!settings.enabled,
         base_url: settings.base_url || '',
         model: settings.model || '',
-        timeout_seconds: Number(settings.timeout_seconds) || 120,
+        timeout_seconds: Number(settings.timeout_seconds) || 300,
         temperature: Number(settings.temperature) || 0,
         max_tokens: Number(settings.max_tokens) || 4000,
         max_sample_chars: Number(settings.max_sample_chars) || 24000,
@@ -2764,7 +2765,7 @@ function AIPage({ notify }) {
           base_url: settings.base_url,
           model: settings.model,
           api_key: keyInput.trim() || null,
-          timeout_seconds: Number(settings.timeout_seconds) || 120,
+          timeout_seconds: Number(settings.timeout_seconds) || 300,
           verify_ssl: !!settings.verify_ssl,
         }),
       });
@@ -2783,6 +2784,7 @@ function AIPage({ notify }) {
     if (!logPath.trim()) { notify('先选择日志文件或目录', true); return; }
     setAnalyzing(true);
     setResult(null);
+    setAnalyzeError('');
     setSelected({});
     try {
       const payload = await api('/api/ai/analyze', {
@@ -2799,6 +2801,7 @@ function AIPage({ notify }) {
       setSelected(next);
       notify(`草案已生成：${payload.summary.new} 条新增、${payload.summary.modified} 条改写`);
     } catch (e) {
+      setAnalyzeError(e.message);
       notify(e.message, true);
     } finally {
       setAnalyzing(false);
@@ -2963,12 +2966,21 @@ function AIPage({ notify }) {
       />
       <div class="detail-actions">
         <button class="btn btn-primary" onClick=${analyze} disabled=${analyzing || !settings.enabled}>
-          <${Icon} name="play" />${analyzing ? '分析中…' : '开始分析'}
+          <${Icon} name="play" />${analyzing ? '分析中…（本地推理模型可能要几分钟）' : '开始分析'}
         </button>
         <span class="small" style=${{ color: 'var(--t3)' }}>
           ${settings.enabled ? '分析会消耗一次模型调用，日志越长花费越高' : '先在右上角启用 AI 分析'}
         </span>
       </div>
+      ${analyzeError
+        ? html`<div class="notice danger" style=${{ marginTop: '10px' }}>
+            <${Icon} name="alert-circle" size=${15} />
+            <div class="grow">
+              <div>分析失败：${analyzeError}</div>
+              <div class="small">本地推理模型建议把超时调到 300 秒以上；若输出被截断，可减小「日志摘要上限」再试。</div>
+            </div>
+          </div>`
+        : null}
     <//>
 
     ${result
@@ -2985,6 +2997,12 @@ function AIPage({ notify }) {
             </button>
           </div>`}
         >
+          ${result.truncated
+            ? html`<div class="notice danger" style=${{ marginBottom: '10px' }}>
+                <${Icon} name="alert-triangle" size=${15} />
+                <div class="grow">模型输出被「最大输出 token」截断，只抢救回已写完的规则；建议调大该值，或调小日志摘要上限后重跑。</div>
+              </div>`
+            : null}
           <div class="notice hint">
             写回只重建 rules 段并递增版本，其余段落（fail_fast / stall / loop 与头部说明）逐字保留；
             旧文件会备份成 .yml.bak-时间戳。段内注释会被重建，原注释在备份里。

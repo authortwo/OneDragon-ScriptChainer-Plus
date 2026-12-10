@@ -35,7 +35,9 @@ UPDATE_MODE_LABEL: dict[str, str] = {
 DEFAULT_UPDATE_MODE = 'incremental'
 DEFAULT_BASE_URL = 'https://api.deepseek.com/v1'
 DEFAULT_MODEL = 'deepseek-chat'
-DEFAULT_TIMEOUT_SECONDS = 120
+DEFAULT_TIMEOUT_SECONDS = 300
+"""本地推理模型（DeepSeek V4.1 Flash 等）一次分析会产生近 2 万 reasoning
+token，120 秒经常不够。云端模型通常十几秒就返回，调大上限不会拖慢它们。"""
 DEFAULT_TEMPERATURE = 0.2
 DEFAULT_MAX_TOKENS = 4000
 DEFAULT_MAX_SAMPLE_CHARS = 24000

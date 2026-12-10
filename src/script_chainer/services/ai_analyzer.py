@@ -266,10 +266,13 @@ def call_chat(
         raise AIAnalysisError('模型返回了空内容，检查模型名是否正确')
 
     usage = data.get('usage') or {}
+    finish_reason = str(choice.get('finish_reason') or '')
     return {
         'content': str(content),
         'model': str(data.get('model') or config.model),
         'elapsed_ms': elapsed_ms,
+        'finish_reason': finish_reason,
+        'truncated': finish_reason == 'length',
         'usage': {
             'prompt_tokens': int(usage.get('prompt_tokens') or 0),
             'completion_tokens': int(usage.get('completion_tokens') or 0),
@@ -300,6 +303,59 @@ def test_connection(config: AIConfig | None = None) -> dict:
 # 解析与校验
 # ----------------------------------------------------------------------
 
+def _salvage_rules(text: str) -> list[dict]:
+    """从被 max_tokens 截断的 JSON 数组里抢救出已经写完整的规则对象。
+
+    推理模型（如 deepseek-v4.1-flash）会先输出上万 token 的思考过程，正文
+    很容易在收尾处被截断，整段 ``json.loads`` 会失败。但只要前面几条规则的
+    花括号已经闭合，它们就是可用草案，不该因为最后一条没写完就全部丢弃。
+    """
+    anchor = text.find('"rules"')
+    if anchor < 0:
+        anchor = text.find("'rules'")
+    if anchor < 0:
+        return []
+    bracket = text.find('[', anchor)
+    if bracket < 0:
+        return []
+
+    rules: list[dict] = []
+    depth = 0
+    in_string = False
+    escaped = False
+    obj_start = -1
+    for index in range(bracket + 1, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == '{':
+            if depth == 0:
+                obj_start = index
+            depth += 1
+        elif char == '}':
+            depth -= 1
+            if depth == 0 and obj_start >= 0:
+                raw = text[obj_start:index + 1]
+                try:
+                    item = json.loads(raw)
+                except ValueError:
+                    item = None
+                if isinstance(item, dict) and str(item.get('match') or '').strip():
+                    rules.append(item)
+                obj_start = -1
+        elif char == ']' and depth == 0:
+            break
+    return rules
+
+
 def _loads_any(text: str):
     candidates = [match.group(1) for match in _FENCE.finditer(text)]
     candidates.append(text)
@@ -320,6 +376,10 @@ def _loads_any(text: str):
             return {'rules': json.loads(text[start:end + 1])}
         except ValueError:
             pass
+    # 整段解析失败：很可能正文在收尾处被截断，抢救已经写完的规则
+    saved = _salvage_rules(text)
+    if saved:
+        return {'rules': saved}
     raise AIAnalysisError(f'模型输出不是合法 JSON，无法解析规则草案：{_short(text, 200)}')
 
 
@@ -561,6 +621,8 @@ def analyze(profile_id: str, log_path: str, mode: str | None = None) -> dict:
         'log': meta,
         'draft': draft,
         'rejected': rejected,
+        'truncated': result['truncated'],
+        'finish_reason': result['finish_reason'],
         'summary': {
             **counts,
             'rejected': len(rejected),

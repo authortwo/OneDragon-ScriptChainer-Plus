@@ -137,6 +137,23 @@ class ParseTests(unittest.TestCase):
         with self.assertRaises(ai_analyzer.AIAnalysisError):
             ai_analyzer.parse_draft('{"rules": []}')
 
+    def test_salvage_truncated_json(self):
+        """推理模型正文在收尾处被截断时，抢救已经写完的规则。"""
+        raw = (
+            '{"rules": ['
+            '{"id": "a.one", "name": "第一条", "level": "task", "match": "失败一"}, '
+            '{"id": "a.two", "name": "第二条", "level": "task", "match": "失败二"}, '
+            '{"id": "a.three", "name": "第三条", "match": "卡死'
+        )
+        rules = ai_analyzer.parse_draft(raw)
+        self.assertEqual([item['id'] for item in rules], ['a.one', 'a.two'])
+
+    def test_salvage_ignores_incomplete_match(self):
+        """match 还没写完的规则不能抢救，否则会写出半截正则。"""
+        raw = '{"rules": [{"id": "ok", "match": "成功"}, {"id": "bad", "mat'
+        rules = ai_analyzer.parse_draft(raw)
+        self.assertEqual([item['id'] for item in rules], ['ok'])
+
 
 class EvaluateTests(unittest.TestCase):
     def test_counts_hits_and_overlap(self):
@@ -312,6 +329,7 @@ class AnalyzeTests(unittest.TestCase):
             return_value={
                 'content': json.dumps(payload, ensure_ascii=False),
                 'model': 'fake', 'elapsed_ms': 12,
+                'finish_reason': 'stop', 'truncated': False,
                 'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
             },
         ):
