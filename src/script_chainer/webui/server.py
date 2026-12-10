@@ -25,6 +25,7 @@ from one_dragon.envs.env_config import EnvConfig
 from one_dragon.envs.repo_config import RepoConfig
 from one_dragon.utils import os_utils
 from one_dragon.version import __version__
+from script_chainer.config.ai_config import UPDATE_MODE_LABEL, AIConfig, encrypt_secret
 from script_chainer.config.run_config import (
     LOCK_POLICIES,
     SCHEDULE_DEFAULT_KEY,
@@ -42,6 +43,7 @@ from script_chainer.config.script_config import (
     ScriptType,
 )
 from script_chainer.services import chain_schedule, log_rules, push_settings
+from script_chainer.services import ai_analyzer
 from script_chainer.services.autostart import launch_daemon_now, launch_plan_now
 from script_chainer.services.elevated_runner import ensure_task_registered, task_registered
 from script_chainer.services.script_rules import parse_fail_fast, parse_loop
@@ -212,6 +214,60 @@ class RuleApplyRequest(BaseModel):
     profile_id: str
     chain: str
     index: int = 0
+
+
+class AISettingsPatch(BaseModel):
+    """AI 模型设置的部分更新；api_key 只在填写时覆盖，留空表示不改。"""
+
+    enabled: bool | None = None
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    clear_key: bool = False
+    timeout_seconds: int | None = None
+    temperature: float | None = None
+    max_tokens: int | None = None
+    max_sample_chars: int | None = None
+    update_mode: str | None = None
+    verify_ssl: bool | None = None
+    prompt_extra: str | None = None
+
+
+class AITestRequest(BaseModel):
+    """连接测试的临时覆盖项；不传则用已保存的配置，便于「先测后存」。"""
+
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    timeout_seconds: int | None = None
+    verify_ssl: bool | None = None
+
+
+class AIAnalyzeRequest(BaseModel):
+    """分析日志生成规则草案；mode 留空时用设置里的默认策略。"""
+
+    profile_id: str
+    log_path: str
+    mode: str | None = None
+
+
+class AIRuleItem(BaseModel):
+    """草案里的一条规则，由界面勾选后原样回传。"""
+
+    id: str
+    name: str = ''
+    level: str = 'task'
+    action: str = ''
+    match: str
+    hint: str = ''
+    hits: int = 0
+
+
+class AIApplyRequest(BaseModel):
+    """把用户确认过的完整规则列表写回规则集。"""
+
+    profile_id: str
+    rules: list[AIRuleItem]
 
 
 class _Runtime:
@@ -550,6 +606,30 @@ def _settings_payload() -> dict:
             {'label': item.label, 'value': item.source_id}
             for item in repo_config.resource_sources
         ],
+    }
+
+
+def ai_settings_payload() -> dict:
+    """AI 模型设置；密钥只回掩码，明文永不出后端。"""
+    config = AIConfig()
+    return {
+        'enabled': config.enabled,
+        'base_url': config.base_url,
+        'chat_url': config.chat_url,
+        'model': config.model,
+        'has_key': config.has_api_key,
+        'masked_key': config.masked_api_key,
+        'timeout_seconds': config.timeout_seconds,
+        'temperature': config.temperature,
+        'max_tokens': config.max_tokens,
+        'max_sample_chars': config.max_sample_chars,
+        'verify_ssl': config.verify_ssl,
+        'update_mode': config.update_mode,
+        'update_modes': [
+            {'value': key, 'label': label} for key, label in UPDATE_MODE_LABEL.items()
+        ],
+        'prompt_extra': config.prompt_extra,
+        'config_path': config.file_path or '',
     }
 
 
@@ -1258,6 +1338,99 @@ def create_app(on_theme_change=None) -> FastAPI:
             },
             'chain': _chain_payload(body.chain),
         }
+
+    # ------------------------------------------------------------------
+    # AI 模型与日志分析
+    # ------------------------------------------------------------------
+
+    @app.get('/api/ai/settings')
+    def get_ai_settings() -> dict:
+        return ai_settings_payload()
+
+    @app.put('/api/ai/settings')
+    def update_ai_settings(body: AISettingsPatch) -> dict:
+        config = AIConfig()
+        data = config.data if isinstance(config.data, dict) else {}
+        config.data = data
+
+        if body.enabled is not None:
+            data['enabled'] = bool(body.enabled)
+        if body.base_url is not None:
+            data['base_url'] = body.base_url.strip()
+        if body.model is not None:
+            data['model'] = body.model.strip()
+        if body.clear_key:
+            data.pop('api_key', None)
+        elif body.api_key is not None and body.api_key.strip():
+            data['api_key'] = encrypt_secret(body.api_key.strip())
+        if body.timeout_seconds is not None:
+            data['timeout_seconds'] = max(10, int(body.timeout_seconds))
+        if body.temperature is not None:
+            data['temperature'] = min(2.0, max(0.0, float(body.temperature)))
+        if body.max_tokens is not None:
+            data['max_tokens'] = max(256, int(body.max_tokens))
+        if body.max_sample_chars is not None:
+            data['max_sample_chars'] = max(2000, int(body.max_sample_chars))
+        if body.update_mode is not None:
+            mode = body.update_mode.strip().lower()
+            if mode not in UPDATE_MODE_LABEL:
+                raise HTTPException(status_code=400, detail=f'未知的更新策略 {mode}')
+            data['update_mode'] = mode
+        if body.verify_ssl is not None:
+            data['verify_ssl'] = bool(body.verify_ssl)
+        if body.prompt_extra is not None:
+            data['prompt_extra'] = body.prompt_extra.strip()
+
+        config.save()
+        return ai_settings_payload()
+
+    @app.post('/api/ai/test')
+    def test_ai(body: AITestRequest | None = None) -> dict:
+        """用已保存的配置发一次最小请求；body 可临时覆盖，便于先测后存。"""
+        config = AIConfig()
+        if body is not None:
+            data = config.data if isinstance(config.data, dict) else {}
+            config.data = data
+            if body.base_url and body.base_url.strip():
+                data['base_url'] = body.base_url.strip()
+            if body.model and body.model.strip():
+                data['model'] = body.model.strip()
+            if body.api_key and body.api_key.strip():
+                data['api_key'] = encrypt_secret(body.api_key.strip())
+            if body.timeout_seconds:
+                data['timeout_seconds'] = max(10, int(body.timeout_seconds))
+            if body.verify_ssl is not None:
+                data['verify_ssl'] = bool(body.verify_ssl)
+        try:
+            return ai_analyzer.test_connection(config)
+        except ai_analyzer.AIAnalysisError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post('/api/ai/analyze')
+    def analyze_logs(body: AIAnalyzeRequest) -> dict:
+        """分析日志产出规则草案。不写任何文件，写入必须再走 /api/ai/apply。"""
+        if not AIConfig().enabled:
+            raise HTTPException(status_code=400, detail='AI 分析未启用，请先在设置里打开开关')
+        try:
+            return ai_analyzer.analyze(body.profile_id, body.log_path, body.mode)
+        except log_rules.RuleFileError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ai_analyzer.AIAnalysisError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post('/api/ai/apply')
+    def apply_ai_rules(body: AIApplyRequest) -> dict:
+        """把用户确认过的规则列表写回规则集（只改 rules 段，其余保留）。"""
+        try:
+            profile = ai_analyzer.apply_rules(
+                body.profile_id,
+                [item.model_dump() for item in body.rules],
+            )
+        except log_rules.RuleFileError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ai_analyzer.AIAnalysisError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {'profile': profile, 'profiles': log_rules.list_profiles()}
 
     @app.post('/api/dialog/pick')
     def pick_dialog(body: DialogRequest) -> dict:

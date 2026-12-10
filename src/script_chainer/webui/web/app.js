@@ -14,6 +14,7 @@ const PAGES = [
   { key: 'policy', label: '运行策略', icon: 'sliders-horizontal', group: '配置', desc: '时间窗、截止、重试、锁屏与账户校验' },
   { key: 'notify', label: '消息推送', icon: 'bell', group: '配置', desc: '推送渠道、测试推送与通知时机' },
   { key: 'rules', label: '日志规则', icon: 'scroll-text', group: '配置', desc: '任务级错误与卡死打转规则集，可加载、试跑、下发到脚本' },
+  { key: 'ai', label: 'AI 模型', icon: 'sparkles', group: '配置', desc: '接入自定义 API 或本地模型，分析日志生成规则草案，确认后才写回' },
   { key: 'settings', label: '设置', icon: 'settings', group: '配置', desc: '下载源、版本更新与运行环境' },
   { key: 'report', label: '运行报告', icon: 'file-text', group: '诊断', desc: '最近一次运行的汇总、明细与日志' },
 ];
@@ -2653,6 +2654,383 @@ function RulesPage({ data, notify }) {
 
 /* ------------------------------ 设置 ------------------------------ */
 
+const AI_ORIGIN_META = {
+  new: { label: '新增', cls: 'tag-ok' },
+  modified: { label: '改写', cls: 'tag-pre' },
+  unchanged: { label: '未变', cls: 'tag-off' },
+  existing: { label: '现有', cls: 'tag-empty' },
+  dropped: { label: '建议删除', cls: 'tag-rule-stop' },
+};
+
+function AIPage({ notify }) {
+  const [settings, setSettings] = useState(null);
+  const [keyInput, setKeyInput] = useState('');
+  const [profiles, setProfiles] = useState([]);
+  const [profileId, setProfileId] = useState('');
+  const [logPath, setLogPath] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [result, setResult] = useState(null);
+  const [selected, setSelected] = useState({});
+  const [applying, setApplying] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const payload = await api('/api/ai/settings');
+        setSettings(payload);
+      } catch (e) {
+        notify(e.message, true);
+      }
+      try {
+        const payload = await api('/api/rules');
+        const list = payload.profiles || [];
+        setProfiles(list);
+        const first = list[0];
+        if (first) {
+          setProfileId(first.id);
+          const dir = (first.source || {}).log_dir;
+          if (dir) setLogPath(dir);
+        }
+      } catch (e) { /* 规则集读不到不影响模型设置 */ }
+    })();
+  }, []);
+
+  const patch = (key, value) => setSettings((current) => ({ ...current, [key]: value }));
+
+  const pickProfile = (id) => {
+    setProfileId(id);
+    const hit = profiles.find((item) => item.id === id);
+    const dir = hit && hit.source ? hit.source.log_dir : '';
+    if (dir) setLogPath(dir);
+  };
+
+  const save = async () => {
+    if (!settings) return;
+    setSaving(true);
+    try {
+      const body = {
+        enabled: !!settings.enabled,
+        base_url: settings.base_url || '',
+        model: settings.model || '',
+        timeout_seconds: Number(settings.timeout_seconds) || 120,
+        temperature: Number(settings.temperature) || 0,
+        max_tokens: Number(settings.max_tokens) || 4000,
+        max_sample_chars: Number(settings.max_sample_chars) || 24000,
+        update_mode: settings.update_mode || 'incremental',
+        verify_ssl: !!settings.verify_ssl,
+        prompt_extra: settings.prompt_extra || '',
+        clear_key: false,
+      };
+      if (keyInput.trim()) body.api_key = keyInput.trim();
+      const payload = await api('/api/ai/settings', { method: 'PUT', body: JSON.stringify(body) });
+      setSettings(payload);
+      setKeyInput('');
+      notify('AI 设置已保存');
+    } catch (e) {
+      notify(e.message, true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const clearKey = async () => {
+    setSaving(true);
+    try {
+      const payload = await api('/api/ai/settings', {
+        method: 'PUT', body: JSON.stringify({ clear_key: true }),
+      });
+      setSettings(payload);
+      setKeyInput('');
+      setTestResult(null);
+      notify('已清除 API Key');
+    } catch (e) {
+      notify(e.message, true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const testConn = async () => {
+    if (!settings) return;
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const payload = await api('/api/ai/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          base_url: settings.base_url,
+          model: settings.model,
+          api_key: keyInput.trim() || null,
+          timeout_seconds: Number(settings.timeout_seconds) || 120,
+          verify_ssl: !!settings.verify_ssl,
+        }),
+      });
+      setTestResult(payload);
+      notify(payload.message);
+    } catch (e) {
+      setTestResult({ ok: false, message: e.message });
+      notify(e.message, true);
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const analyze = async () => {
+    if (!profileId) { notify('先选择规则集', true); return; }
+    if (!logPath.trim()) { notify('先选择日志文件或目录', true); return; }
+    setAnalyzing(true);
+    setResult(null);
+    setSelected({});
+    try {
+      const payload = await api('/api/ai/analyze', {
+        method: 'POST',
+        body: JSON.stringify({
+          profile_id: profileId,
+          log_path: logPath.trim(),
+          mode: settings.update_mode || 'incremental',
+        }),
+      });
+      setResult(payload);
+      const next = {};
+      (payload.draft || []).forEach((item) => { next[item.id] = !!item.selected_default; });
+      setSelected(next);
+      notify(`草案已生成：${payload.summary.new} 条新增、${payload.summary.modified} 条改写`);
+    } catch (e) {
+      notify(e.message, true);
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const toggle = (id) => setSelected((current) => ({ ...current, [id]: !current[id] }));
+
+  const selectAll = (flag) => {
+    if (!result) return;
+    const next = {};
+    (result.draft || []).forEach((item) => {
+      next[item.id] = flag ? item.status !== 'risky' : false;
+    });
+    setSelected(next);
+  };
+
+  const pickProposals = () => {
+    if (!result) return;
+    const next = {};
+    (result.draft || []).forEach((item) => {
+      next[item.id] = (item.origin === 'new' || item.origin === 'modified') && item.status === 'ok';
+    });
+    setSelected(next);
+  };
+
+  const chosen = useMemo(
+    () => (result ? (result.draft || []).filter((item) => selected[item.id]) : []),
+    [result, selected],
+  );
+
+  const applyDraft = async () => {
+    if (!chosen.length) { notify('没有勾选任何规则', true); return; }
+    setApplying(true);
+    try {
+      const payload = await api('/api/ai/apply', {
+        method: 'POST',
+        body: JSON.stringify({
+          profile_id: profileId,
+          rules: chosen.map((item) => ({
+            id: item.id, name: item.name, level: item.level, action: item.action,
+            match: item.match, hint: item.hint || '', hits: item.hits || 0,
+          })),
+        }),
+      });
+      notify(`已写回 ${chosen.length} 条规则，规则集版本 v${payload.profile.version}`);
+      setResult(null);
+      setSelected({});
+      setProfiles(payload.profiles || profiles);
+    } catch (e) {
+      notify(e.message, true);
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  if (!settings) {
+    return html`<div class="page"><div class="loading-block">加载 AI 设置…</div></div>`;
+  }
+
+  const modeOptions = settings.update_modes || [
+    { value: 'incremental', label: '增量补充' },
+    { value: 'rewrite', label: '整体重写' },
+  ];
+  const keyHint = settings.has_key
+    ? `已保存：${settings.masked_key}（密文存盘，界面不回显明文）`
+    : '尚未配置密钥；本地模型（Ollama 等）可填任意占位符';
+
+  return html`<div class="page">
+    <div class="page-toolbar">
+      <div class="toolbar-note">
+        <${Icon} name="shield-check" size=${15} />
+        分析只产出草案，写入必须由你勾选确认
+      </div>
+      <div class="grow"></div>
+      <button class="btn" onClick=${testConn} disabled=${testing || saving}>
+        <${Icon} name="plug-zap" />${testing ? '测试中…' : '测试连接'}
+      </button>
+      <button class="btn btn-primary" onClick=${save} disabled=${saving}>
+        <${Icon} name="save" />${saving ? '保存中…' : '保存'}
+      </button>
+    </div>
+
+    <${Card} title="模型接口" icon="bot" sub="OpenAI 兼容协议，云端与本地离线模型通用">
+      <${ToggleRow}
+        title="启用 AI 分析"
+        desc="关闭后仅保留配置，分析按钮不可用"
+        on=${!!settings.enabled}
+        onChange=${(value) => patch('enabled', value)}
+      />
+      <div class="grid-2" style=${{ marginTop: '12px' }}>
+        <${Field} label="接口地址（Base URL）" hint="如 https://api.deepseek.com/v1、http://192.168.1.2:11434/v1">
+          <input class="input mono" value=${settings.base_url || ''} placeholder="https://api.deepseek.com/v1"
+            onInput=${(e) => patch('base_url', e.target.value)} />
+        <//>
+        <${Field} label="模型名" hint="如 deepseek-chat、qwen2.5:14b、llama3.1">
+          <input class="input mono" value=${settings.model || ''} placeholder="deepseek-chat"
+            onInput=${(e) => patch('model', e.target.value)} />
+        <//>
+      </div>
+      <${Field} label="API Key" hint=${keyHint}>
+        <div class="input-group">
+          <input class="input mono" type="password" value=${keyInput} placeholder="留空表示不修改已保存的密钥"
+            onInput=${(e) => setKeyInput(e.target.value)} />
+          <button class="btn" onClick=${clearKey} disabled=${saving || !settings.has_key}>清除</button>
+        </div>
+      <//>
+      <div class="grid-4">
+        <${Field} label="超时（秒）">
+          <input class="input" type="number" value=${settings.timeout_seconds} onInput=${(e) => patch('timeout_seconds', e.target.value)} />
+        <//>
+        <${Field} label="温度">
+          <input class="input" type="number" step="0.1" value=${settings.temperature} onInput=${(e) => patch('temperature', e.target.value)} />
+        <//>
+        <${Field} label="最大输出 token">
+          <input class="input" type="number" value=${settings.max_tokens} onInput=${(e) => patch('max_tokens', e.target.value)} />
+        <//>
+        <${Field} label="日志摘要上限（字符）">
+          <input class="input" type="number" value=${settings.max_sample_chars} onInput=${(e) => patch('max_sample_chars', e.target.value)} />
+        <//>
+      </div>
+      <${ToggleRow}
+        title="校验 HTTPS 证书"
+        desc="内网自签证书的端点可关掉；公网端点建议保持开启"
+        on=${!!settings.verify_ssl}
+        onChange=${(value) => patch('verify_ssl', value)}
+      />
+      <${Field} label="领域补充说明（可选）" hint="告诉模型这台机器上什么是正常的，例如「推送成功是每个任务一条，不算错误」">
+        <textarea class="input" rows="3" value=${settings.prompt_extra || ''}
+          onInput=${(e) => patch('prompt_extra', e.target.value)}
+          placeholder="例如：体力不足、找不到已解锁的副本属于正常情况，不要判失败"></textarea>
+      <//>
+      ${testResult
+        ? html`<div class=${'test-result ' + (testResult.ok ? 'ok' : 'err')}>
+            <${Icon} name=${testResult.ok ? 'check-circle-2' : 'alert-circle'} size=${15} />
+            <div class="grow">${testResult.message}${testResult.reply ? ` · 回复：${testResult.reply}` : ''}</div>
+          </div>`
+        : null}
+    <//>
+
+    <${Card} title="分析日志生成规则" icon="sparkles" sub="读日志样本 → 产出草案 → 在真实日志上试跑校验">
+      <div class="grid-2">
+        <${Field} label="规则集" hint="草案会写回这个规则集的 rules 段">
+          <select class="input" value=${profileId} onChange=${(e) => pickProfile(e.target.value)}>
+            ${profiles.map((item) => html`<option key=${item.id} value=${item.id}>${item.name}</option>`)}
+          </select>
+        <//>
+        <${Field} label="更新策略" hint="增量补充只补缺失的失败模式；整体重写会重排整张规则表">
+          <select class="input" value=${settings.update_mode} onChange=${(e) => patch('update_mode', e.target.value)}>
+            ${modeOptions.map((item) => html`<option key=${item.value} value=${item.value}>${item.label}</option>`)}
+          </select>
+        <//>
+      </div>
+      <${PathInput}
+        label="日志文件或目录"
+        hint="目录会按规则集的 probe.include 挑文件；只发送抽样后的摘要，密钥与路径已脱敏"
+        value=${logPath}
+        onChange=${setLogPath}
+        kind="pick_dir"
+        pickLabel="选择目录"
+        notify=${notify}
+      />
+      <div class="detail-actions">
+        <button class="btn btn-primary" onClick=${analyze} disabled=${analyzing || !settings.enabled}>
+          <${Icon} name="play" />${analyzing ? '分析中…' : '开始分析'}
+        </button>
+        <span class="small" style=${{ color: 'var(--t3)' }}>
+          ${settings.enabled ? '分析会消耗一次模型调用，日志越长花费越高' : '先在右上角启用 AI 分析'}
+        </span>
+      </div>
+    <//>
+
+    ${result
+      ? html`<${Card}
+          title="规则草案"
+          icon="flask-conical"
+          sub=${`${result.log.files} 个文件 / ${result.log.records} 条记录 / 发送 ${result.log.samples} 行摘要（${result.log.chars} 字符）· ${result.model}`}
+          actions=${html`<div class="detail-actions">
+            <button class="btn btn-sm" onClick=${() => selectAll(true)}>全选</button>
+            <button class="btn btn-sm" onClick=${pickProposals}>只选新增改写</button>
+            <button class="btn btn-sm" onClick=${() => selectAll(false)}>全不选</button>
+            <button class="btn btn-sm btn-primary" onClick=${applyDraft} disabled=${applying || !chosen.length}>
+              <${Icon} name="save" />${applying ? '写入中…' : `应用选中 ${chosen.length} 条`}
+            </button>
+          </div>`}
+        >
+          <div class="notice hint">
+            写回只重建 rules 段并递增版本，其余段落（fail_fast / stall / loop 与头部说明）逐字保留；
+            旧文件会备份成 .yml.bak-时间戳。段内注释会被重建，原注释在备份里。
+          </div>
+          <div class="rule-list" style=${{ marginTop: '10px' }}>
+            ${(result.draft || []).map((item) => html`<label class="rule-row" key=${item.id}>
+              <div class="rule-head">
+                <input type="checkbox" checked=${!!selected[item.id]} onChange=${() => toggle(item.id)} />
+                <span class=${'tag ' + ((AI_ORIGIN_META[item.origin] || {}).cls || 'tag-empty')}>
+                  ${(AI_ORIGIN_META[item.origin] || {}).label || item.origin}
+                </span>
+                <span class=${'rule-tag ' + item.level}>${item.level_label}</span>
+                <span class="rule-name">${item.name}</span>
+                <span class="rule-hits">
+                  <span class=${item.hits ? 'hit-on' : ''}>${item.hits}</span> 次命中 · ${item.action_label}
+                </span>
+              </div>
+              <code class="rule-match">${item.match}</code>
+              ${item.hint ? html`<div class="rule-hint">${item.hint}</div>` : null}
+              ${item.reason
+                ? html`<div class="rule-hint" style=${{ color: item.status === 'risky' ? 'var(--cfg)' : 'var(--t3)' }}>
+                    <${Icon} name=${item.status === 'risky' ? 'alert-triangle' : 'info'} size=${12} /> ${item.reason}
+                  </div>`
+                : null}
+            </label>`)}
+          </div>
+          ${(result.rejected || []).length
+            ? html`<div class="notice danger" style=${{ marginTop: '12px' }}>
+                <${Icon} name="alert-triangle" size=${15} />
+                <div class="grow">
+                  <div>以下 ${result.rejected.length} 条草案未通过校验，已自动丢弃：</div>
+                  ${result.rejected.map((item) => html`<div class="small">
+                    · ${item.name || item.id}（${item.reason}）
+                  </div>`)}
+                </div>
+              </div>`
+            : null}
+          <div class="small" style=${{ color: 'var(--t3)', marginTop: '10px' }}>
+            本次用量：${result.usage.total_tokens} token · 耗时 ${Math.round(result.elapsed_ms / 1000)} 秒
+            ${result.log.truncated ? ' · 摘要已截断，日志过长时建议缩小范围' : ''}
+          </div>
+        <//>`
+      : null}
+  </div>`;
+}
+
 function SettingsPage({ data, refresh, notify }) {
   const [form, setForm] = useState(data.settings);
   const [busy, setBusy] = useState(false);
@@ -2881,6 +3259,7 @@ function App() {
     report: html`<${ReportPage} data=${data} refresh=${refresh} notify=${notify} />`,
     notify: html`<${NotifyPage} data=${data} refresh=${refresh} notify=${notify} />`,
     rules: html`<${RulesPage} data=${data} refresh=${refresh} notify=${notify} />`,
+    ai: html`<${AIPage} notify=${notify} />`,
     settings: html`<${SettingsPage} data=${data} refresh=${refresh} notify=${notify} />`,
   }[page];
 

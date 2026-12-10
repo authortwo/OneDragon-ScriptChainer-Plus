@@ -47,8 +47,8 @@ class ProfileLoadTest(unittest.TestCase):
     def test_bettergi_profile(self):
         profile = log_rules.get_profile('bettergi')
         self.assertEqual(profile['id'], 'bettergi')
-        self.assertEqual(profile['total'], 26)
-        self.assertEqual(profile['levels'], {'fatal': 5, 'task': 15, 'ignore': 6})
+        self.assertEqual(profile['total'], 27)
+        self.assertEqual(profile['levels'], {'fatal': 5, 'task': 15, 'ignore': 7})
         self.assertEqual(profile['stall']['min_repeats'], 18)
         self.assertEqual(profile['loop']['min_iterations'], 8)
 
@@ -93,9 +93,9 @@ class RuntimeRulesTest(unittest.TestCase):
 
     def test_patterns_follow_levels(self):
         rules = log_rules.runtime_rules('bettergi')
-        # 20 条 fatal+task 进 error_patterns，6 条 ignore 进 ignore_patterns
+        # 20 条 fatal+task 进 error_patterns，7 条 ignore 进 ignore_patterns
         self.assertEqual(len(rules['fail_fast']['error_patterns']), 20)
-        self.assertEqual(len(rules['fail_fast']['ignore_patterns']), 6)
+        self.assertEqual(len(rules['fail_fast']['ignore_patterns']), 7)
         self.assertTrue(rules['fail_fast']['enabled'])
         self.assertEqual(rules['fail_fast']['grace_seconds'], 45)
 

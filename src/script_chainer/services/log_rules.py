@@ -23,6 +23,7 @@ BetterGI 用状态机启动/完成分段、状态机迭代作步进。
 
 from __future__ import annotations
 
+import datetime
 import re
 import shutil
 import time
@@ -303,6 +304,66 @@ def import_profile(source: str, overwrite: bool = False, game: str | None = None
     return _summary(_read(target))
 
 
+def _split_rules_block(text: str) -> tuple[str, str]:
+    """把规则文件切成「rules: 之前」「rules: 之后」两段。
+
+    写回时只重建 rules 段，其余内容（头部大段说明、fail_fast / stall / loop
+    的参数与注释）逐字保留 —— 这些注释是规则集的推理过程，比规则本身更难重写。
+    找不到顶格的 rules: 时抛错，宁可不写也不猜。
+    """
+    match = re.search(r'(?m)^rules:[ \t]*$', text)
+    if match is None:
+        raise RuleFileError('规则文件里找不到顶格的 rules: 段，无法安全写回')
+    header = text[:match.start()]
+    rest = text[match.end():]
+    # rules 段的结束位置：第一条「顶格、非列表项」的行。顶格注释也算结束——
+    # 现有的三个规则集里，段内注释一律缩进两格，顶格注释只出现在段外。
+    tail_at = len(rest)
+    for line_match in re.finditer(r'(?m)^.*$', rest):
+        line = line_match.group(0)
+        if not line.strip() or line[0].isspace() or line.startswith('-'):
+            continue
+        tail_at = line_match.start()
+        break
+    return header, rest[tail_at:]
+
+
+def replace_rules(profile_id: str, rules: list[dict]) -> dict:
+    """用给定规则列表整体替换规则集的 rules 段（AI 草案确认后写入用）。
+
+    只重建 rules 段并递增 version，其余段落原样保留；写入前把旧文件备份成
+    ``<name>.yml.bak-<时间戳>``，段内注释也随备份一起留着。
+    """
+    path = _resolve(profile_id)
+    original = path.read_text(encoding='utf-8')
+    data = _load_yaml(path)
+    new_version = int(data.get('version') or 1) + 1
+    data['version'] = new_version
+    data['rules'] = rules
+    # 先校验内存里的完整规则集，避免把坏正则写进文件
+    _validate(data, path)
+
+    header, tail = _split_rules_block(original)
+    header = re.sub(r'(?m)^version:[ \t]*\d+[ \t]*$', f'version: {new_version}', header, count=1)
+
+    stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+    backup = path.parent / f'{path.name}.bak-{stamp}'
+    shutil.copyfile(path, backup)
+
+    body = yaml.safe_dump(
+        rules, allow_unicode=True, sort_keys=False,
+        default_flow_style=False, width=1_000_000,
+    )
+    block = (
+        'rules:\n'
+        f'  # 本段由 AI 草案写回（{datetime.datetime.now():%Y-%m-%d %H:%M}），'
+        f'原段注释见备份 {backup.name}\n'
+        + ''.join(f'  {line}\n' for line in body.splitlines())
+    )
+    path.write_text(header + block + tail, encoding='utf-8')
+    return get_profile(profile_id)
+
+
 # ----------------------------------------------------------------------
 # 运行时转换
 # ----------------------------------------------------------------------
@@ -514,24 +575,36 @@ def _to_seconds(text: str) -> float | None:
         return None
 
 
+def load_records(log_path: str, spec: dict | None = None) -> tuple[list[dict], list[Path], bool]:
+    """读取日志记录，返回 (记录, 文件列表, 是否截断)。
+
+    试跑与 AI 分析共用这一份解析口径：两种功能看到的日志必须一模一样，
+    否则「试跑命中 30 次」和「AI 分析命中 0 次」会互相矛盾。
+    """
+    files = _log_files(Path(str(log_path).strip()), spec)
+    if not files:
+        raise RuleFileError(f'{log_path} 下没有可读取的日志文件')
+
+    records: list[dict] = []
+    truncated = False
+    for rec in _iter_records(files):
+        records.append(rec)
+        if len(records) >= _MAX_RECORDS:
+            truncated = True
+            break
+    return records, files, truncated
+
+
 def probe(profile_id: str, log_path: str) -> dict:
     """用一份日志（或日志目录）试跑规则集，返回命中统计与打转分析。"""
     started = time.time()
     profile = _read(_resolve(profile_id))
-    files = _log_files(Path(str(log_path).strip()), profile.get('probe'))
-    if not files:
-        raise RuleFileError(f'{log_path} 下没有可试跑的日志文件')
+    records, files, truncated = load_records(log_path, profile.get('probe'))
 
-    records = []
     level_counts: dict[str, int] = {}
-    truncated = False
-    for rec in _iter_records(files):
-        records.append(rec)
+    for rec in records:
         if rec['level']:
             level_counts[rec['level']] = level_counts.get(rec['level'], 0) + 1
-        if len(records) >= _MAX_RECORDS:
-            truncated = True
-            break
 
     # 逐条规则匹配；样例带上时间与级别，方便回日志里定位
     hits = []
