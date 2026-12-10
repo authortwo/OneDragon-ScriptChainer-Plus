@@ -614,6 +614,48 @@ def analyze(profile_id: str, log_path: str, mode: str | None = None) -> dict:
     for entry in draft:
         counts[entry['origin']] = counts.get(entry['origin'], 0) + 1
 
+    # 过程诊断日志：界面「分析日志」区直接展示这些行，用户能看清每一步发生了什么
+    analysis_log = [
+        {'level': 'info', 'message': f'规则集：{profile["name"]}（{profile["id"]}）'},
+        {'level': 'info', 'message': f'更新策略：{"增量补充" if mode == "incremental" else "整体重写"}'},
+        {
+            'level': 'info',
+            'message': (
+                f'日志扫描：{meta["files"]} 个文件 / {meta["records"]} 条记录'
+                f'（含 {meta["error_lines"]} 条错误倾向记录）'
+            ),
+        },
+        {
+            'level': 'info',
+            'message': f'样本摘要：{meta["samples"]} 行 / {meta["chars"]} 字符，'
+                       f'格式 {meta["log_format"]}'
+                       + ('（已截断，可缩小日志范围）' if meta['truncated'] else ''),
+        },
+        {
+            'level': 'info',
+            'message': f'调用模型：{result["model"]}，耗时 {result["elapsed_ms"] / 1000:.1f} 秒，'
+                       f'token {result["usage"]["prompt_tokens"]}+{result["usage"]["completion_tokens"]}'
+                       f'（总计 {result["usage"]["total_tokens"]}）',
+        },
+    ]
+    if result['truncated']:
+        analysis_log.append({
+            'level': 'warn',
+            'message': f'模型输出被截断（finish_reason={result["finish_reason"]}），'
+                       f'只抢救回已写完的规则',
+        })
+    analysis_log.append({
+        'level': 'info',
+        'message': f'草案校验：模型给出 {len(raw_rules)} 条，可用 {len(draft)} 条，'
+                   f'拒绝 {len(rejected)} 条，风险 {sum(1 for e in draft if e["status"] == "risky")} 条',
+    })
+    for item in rejected:
+        analysis_log.append({
+            'level': 'warn',
+            'message': f'拒绝 {item.get("id", "?")}：{item.get("reason", "")}',
+        })
+    analysis_log.append({'level': 'ok', 'message': '分析完成，等待人工确认后才会写回规则文件'})
+
     return {
         'profile_id': profile['id'],
         'profile_name': profile['name'],
@@ -622,6 +664,8 @@ def analyze(profile_id: str, log_path: str, mode: str | None = None) -> dict:
         'log': meta,
         'draft': draft,
         'rejected': rejected,
+        'analysis_log': analysis_log,
+        'raw_output': result['content'],
         'truncated': result['truncated'],
         'finish_reason': result['finish_reason'],
         'summary': {

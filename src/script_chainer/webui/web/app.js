@@ -2676,6 +2676,8 @@ function AIPage({ notify }) {
   const [analyzeError, setAnalyzeError] = useState('');
   const [selected, setSelected] = useState({});
   const [applying, setApplying] = useState(false);
+  const [step, setStep] = useState(1);
+  const [showRaw, setShowRaw] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -2786,6 +2788,7 @@ function AIPage({ notify }) {
     setResult(null);
     setAnalyzeError('');
     setSelected({});
+    setShowRaw(false);
     try {
       const payload = await api('/api/ai/analyze', {
         method: 'POST',
@@ -2799,6 +2802,7 @@ function AIPage({ notify }) {
       const next = {};
       (payload.draft || []).forEach((item) => { next[item.id] = !!item.selected_default; });
       setSelected(next);
+      setStep(2);
       notify(`草案已生成：${payload.summary.new} 条新增、${payload.summary.modified} 条改写`);
     } catch (e) {
       setAnalyzeError(e.message);
@@ -2850,6 +2854,7 @@ function AIPage({ notify }) {
       notify(`已写回 ${chosen.length} 条规则，规则集版本 v${payload.profile.version}`);
       setResult(null);
       setSelected({});
+      setStep(1);
       setProfiles(payload.profiles || profiles);
     } catch (e) {
       notify(e.message, true);
@@ -2870,7 +2875,25 @@ function AIPage({ notify }) {
     ? `已保存：${settings.masked_key}（密文存盘，界面不回显明文）`
     : '尚未配置密钥；本地模型（Ollama 等）可填任意占位符';
 
-  return html`<div class="page">
+  const stepDefs = [
+    { n: 1, label: '配置与分析', done: step > 1 },
+    { n: 2, label: '草案展示', done: step > 2, disabled: !result },
+    { n: 3, label: '确认写回', done: false, disabled: !result || !chosen.length },
+  ];
+  const stepsBar = html`<div class="ai-steps">
+    ${stepDefs.map((item, index) => html`
+      ${index ? html`<span class="ai-step-arrow">›</span>` : null}
+      <button
+        class=${'ai-step' + (step === item.n ? ' active' : '') + (item.done ? ' done' : '') + (item.disabled ? ' disabled' : '')}
+        onClick=${() => { if (!item.disabled) setStep(item.n); }}
+        disabled=${item.disabled}
+      >
+        <span class="ai-step-num">${item.done ? '✓' : item.n}</span>${item.label}
+      </button>
+    `)}
+  </div>`;
+
+  const stepOne = html`
     <div class="page-toolbar">
       <div class="toolbar-note">
         <${Icon} name="shield-check" size=${15} />
@@ -2983,6 +3006,34 @@ function AIPage({ notify }) {
         : null}
     <//>
 
+    ${result && (result.analysis_log || []).length
+      ? html`<${Card}
+          title="分析日志"
+          icon="file-search"
+          sub=${`本次分析的过程诊断 · ${result.model} · ${Math.round(result.elapsed_ms / 1000)} 秒`}
+          actions=${html`<button class="btn btn-sm btn-primary" onClick=${() => setStep(2)}>
+            查看草案 <${Icon} name="arrow-right" size=${14} />
+          </button>`}
+        >
+          <div class="ai-log-box">
+            ${result.analysis_log.map((line) => html`<div class=${'ai-log-line ' + (line.level || '')}>
+              <span class="ai-log-tag">[${line.level || 'info'}]</span><span>${line.message}</span>
+            </div>`)}
+          </div>
+          <div style=${{ marginTop: '12px' }}>
+            <button class="btn btn-sm" onClick=${() => setShowRaw(!showRaw)}>
+              <${Icon} name=${showRaw ? 'chevron-up' : 'chevron-down'} size=${14} />
+              ${showRaw ? '收起' : '展开'}模型原始输出（${(result.raw_output || '').length} 字符）
+            </button>
+            ${showRaw
+              ? html`<pre class="ai-raw" style=${{ marginTop: '8px' }}>${result.raw_output || '(无输出)'}</pre>`
+              : null}
+          </div>
+        <//>`
+      : null}
+  `;
+
+  const stepTwo = html`
     ${result
       ? html`<${Card}
           title="规则草案"
@@ -2992,9 +3043,6 @@ function AIPage({ notify }) {
             <button class="btn btn-sm" onClick=${() => selectAll(true)}>全选</button>
             <button class="btn btn-sm" onClick=${pickProposals}>只选新增改写</button>
             <button class="btn btn-sm" onClick=${() => selectAll(false)}>全不选</button>
-            <button class="btn btn-sm btn-primary" onClick=${applyDraft} disabled=${applying || !chosen.length}>
-              <${Icon} name="save" />${applying ? '写入中…' : `应用选中 ${chosen.length} 条`}
-            </button>
           </div>`}
         >
           ${result.truncated
@@ -3044,8 +3092,66 @@ function AIPage({ notify }) {
             本次用量：${result.usage.total_tokens} token · 耗时 ${Math.round(result.elapsed_ms / 1000)} 秒
             ${result.log.truncated ? ' · 摘要已截断，日志过长时建议缩小范围' : ''}
           </div>
+          <div class="ai-wizard-actions">
+            <button class="btn" onClick=${() => setStep(1)}>
+              <${Icon} name="arrow-left" size=${14} />返回配置与分析
+            </button>
+            <div class="grow"></div>
+            <button class="btn btn-primary" onClick=${() => setStep(3)} disabled=${!chosen.length}>
+              确认写回（${chosen.length} 条）<${Icon} name="arrow-right" size=${14} />
+            </button>
+          </div>
         <//>`
       : null}
+  `;
+
+  const stepThree = html`
+    ${result
+      ? html`<${Card}
+          title="确认写回"
+          icon="clipboard-check"
+          sub=${`下列 ${chosen.length} 条规则将写入「${result.profile_name}」，写入前会再备份原文件`}
+        >
+          ${result.truncated
+            ? html`<div class="notice danger" style=${{ marginBottom: '12px' }}>
+                <${Icon} name="alert-triangle" size=${15} />
+                <div class="grow">模型输出曾被截断，可能漏掉部分规则；建议调大「最大输出 token」重跑后再写回。</div>
+              </div>`
+            : null}
+          <div class="notice hint">
+            写回只重建 <code>rules:</code> 段并递增版本，头部注释与 fail_fast / stall / loop 逐字保留；
+            旧文件会备份成 .yml.bak-时间戳。确认无误后再点「确认写入」。
+          </div>
+          <div class="ai-confirm-list" style=${{ marginTop: '12px' }}>
+            ${chosen.map((item) => html`<div class="ai-confirm-item" key=${item.id}>
+              <span class=${'tag ' + ((AI_ORIGIN_META[item.origin] || {}).cls || 'tag-empty')}>
+                ${(AI_ORIGIN_META[item.origin] || {}).label || item.origin}
+              </span>
+              <span class="rule-tag ${item.level}">${item.level_label}</span>
+              <span class="rule-name">${item.name}</span>
+              <span class="ci-match">${item.match}</span>
+              <span class="small">${item.hits} 次命中</span>
+              <span class="ci-level small">${item.action_label}</span>
+            </div>`)}
+          </div>
+          <div class="ai-wizard-actions">
+            <button class="btn" onClick=${() => setStep(2)}>
+              <${Icon} name="arrow-left" size=${14} />返回修改草案
+            </button>
+            <div class="grow"></div>
+            <button class="btn btn-primary" onClick=${applyDraft} disabled=${applying}>
+              <${Icon} name="save" />${applying ? '写入中…' : `确认写入 ${chosen.length} 条规则`}
+            </button>
+          </div>
+        <//>`
+      : null}
+  `;
+
+  return html`<div class="page">
+    ${stepsBar}
+    ${step === 1 ? stepOne : null}
+    ${step === 2 ? stepTwo : null}
+    ${step === 3 ? stepThree : null}
   </div>`;
 }
 
