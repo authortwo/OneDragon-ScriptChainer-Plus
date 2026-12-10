@@ -2678,6 +2678,9 @@ function AIPage({ notify }) {
   const [applying, setApplying] = useState(false);
   const [step, setStep] = useState(1);
   const [showRaw, setShowRaw] = useState(false);
+  const [dryRunResult, setDryRunResult] = useState(null);
+  const [dryRunning, setDryRunning] = useState(false);
+  const [dryRunError, setDryRunError] = useState('');
 
   useEffect(() => {
     (async () => {
@@ -2789,6 +2792,8 @@ function AIPage({ notify }) {
     setAnalyzeError('');
     setSelected({});
     setShowRaw(false);
+    setDryRunResult(null);
+    setDryRunError('');
     try {
       const payload = await api('/api/ai/analyze', {
         method: 'POST',
@@ -2837,6 +2842,36 @@ function AIPage({ notify }) {
     [result, selected],
   );
 
+  const dryRun = async () => {
+    if (!chosen.length) { notify('没有勾选任何规则', true); return; }
+    setDryRunning(true);
+    setDryRunError('');
+    setDryRunResult(null);
+    try {
+      const payload = await api('/api/ai/dryrun', {
+        method: 'POST',
+        body: JSON.stringify({
+          profile_id: profileId,
+          log_path: logPath.trim(),
+          rules: chosen.map((item) => ({
+            id: item.id, name: item.name, level: item.level, action: item.action,
+            match: item.match, hint: item.hint || '', hits: item.hits || 0,
+          })),
+        }),
+      });
+      setDryRunResult(payload);
+      setStep(3);
+      notify(payload.summary.safe
+        ? `试跑通过：${payload.summary.pass} 条正常，可确认写回`
+        : `试跑发现 ${payload.summary.risk + payload.summary.error} 条风险规则，请逐条核对`);
+    } catch (e) {
+      setDryRunError(e.message);
+      notify(e.message, true);
+    } finally {
+      setDryRunning(false);
+    }
+  };
+
   const applyDraft = async () => {
     if (!chosen.length) { notify('没有勾选任何规则', true); return; }
     setApplying(true);
@@ -2854,6 +2889,8 @@ function AIPage({ notify }) {
       notify(`已写回 ${chosen.length} 条规则，规则集版本 v${payload.profile.version}`);
       setResult(null);
       setSelected({});
+      setDryRunResult(null);
+      setDryRunError('');
       setStep(1);
       setProfiles(payload.profiles || profiles);
     } catch (e) {
@@ -2878,7 +2915,8 @@ function AIPage({ notify }) {
   const stepDefs = [
     { n: 1, label: '配置与分析', done: step > 1 },
     { n: 2, label: '草案展示', done: step > 2, disabled: !result },
-    { n: 3, label: '确认写回', done: false, disabled: !result || !chosen.length },
+    { n: 3, label: '试跑验证', done: step > 3, disabled: !result || !chosen.length },
+    { n: 4, label: '确认写回', done: false, disabled: !dryRunResult || !chosen.length },
   ];
   const stepsBar = html`<div class="ai-steps">
     ${stepDefs.map((item, index) => html`
@@ -3097,21 +3135,104 @@ function AIPage({ notify }) {
               <${Icon} name="arrow-left" size=${14} />返回配置与分析
             </button>
             <div class="grow"></div>
-            <button class="btn btn-primary" onClick=${() => setStep(3)} disabled=${!chosen.length}>
-              确认写回（${chosen.length} 条）<${Icon} name="arrow-right" size=${14} />
+            <button class="btn btn-primary" onClick=${dryRun} disabled=${dryRunning || !chosen.length}>
+              <${Icon} name="play" size=${14} />${dryRunning ? '试跑中…' : `试跑选中规则（${chosen.length} 条）`}
+            </button>
+          </div>
+          ${dryRunError
+            ? html`<div class="notice danger" style=${{ marginTop: '10px' }}>
+                <${Icon} name="alert-circle" size=${15} />
+                <div class="grow">试跑失败：${dryRunError}</div>
+              </div>`
+            : null}
+        <//>`
+      : null}
+  `;
+
+  const VERDICT_META = {
+    pass: { cls: 'tag-pass', label: '正常', icon: 'check-circle-2' },
+    risk: { cls: 'tag-risk', label: '误伤风险', icon: 'alert-triangle' },
+    miss: { cls: 'tag-miss', label: '未命中', icon: 'info' },
+    error: { cls: 'tag-risk', label: '规则错误', icon: 'alert-circle' },
+  };
+
+  const stepThree = html`
+    ${dryRunResult
+      ? html`<${Card}
+          title="试跑验证"
+          icon="flask-conical"
+          sub=${`用候选规则集在真实日志上跑一遍 · ${dryRunResult.log.files} 个文件 / ${dryRunResult.log.records} 条记录`}
+          actions=${html`<button class="btn btn-sm" onClick=${dryRun} disabled=${dryRunning}>
+            <${Icon} name="refresh-cw" />重新试跑
+          </button>`}
+        >
+          <div class=${'notice ' + (dryRunResult.summary.safe ? 'ok' : 'danger')} style=${{ marginBottom: '12px' }}>
+            <${Icon} name=${dryRunResult.summary.safe ? 'check-circle-2' : 'alert-triangle'} size=${16} />
+            <div class="grow">
+              <div>${dryRunResult.summary.safe
+                ? '试跑通过：所有规则在真实日志上表现正常，可以进入写回确认'
+                : `试跑发现风险：${dryRunResult.summary.risk} 条误伤风险、${dryRunResult.summary.error} 条错误、${dryRunResult.summary.miss} 条未命中，请逐条核对`}</div>
+              <div class="small">共 ${dryRunResult.summary.total} 条候选规则，正常 ${dryRunResult.summary.pass} 条</div>
+            </div>
+          </div>
+          <div class="ai-log-box" style=${{ marginBottom: '12px' }}>
+            ${(dryRunResult.run_log || []).map((line) => html`<div class=${'ai-log-line ' + (line.level || '')}>
+              <span class="ai-log-tag">[${line.level || 'info'}]</span><span>${line.message}</span>
+            </div>`)}
+          </div>
+          <div class="ai-dryrun-list">
+            ${(dryRunResult.results || []).map((item) => {
+              const meta = VERDICT_META[item.verdict] || VERDICT_META.pass;
+              return html`<div class="ai-dryrun-item ${item.verdict}" key=${item.id}>
+                <div class="ai-dryrun-head">
+                  <span class=${'tag ' + meta.cls}>
+                    <${Icon} name=${meta.icon} size=${13} />${item.verdict_label}
+                  </span>
+                  <span class="rule-tag ${item.level}">${item.level_label}</span>
+                  <span class="rule-name">${item.name}</span>
+                  <span class="rule-hits"><span class=${item.hits ? 'hit-on' : ''}>${item.hits}</span> 次命中 · ${item.action_label}</span>
+                  ${item.overlap_ratio ? html`<span class="small">误伤 ${Math.round(item.overlap_ratio * 100)}%</span>` : null}
+                </div>
+                <code class="rule-match">${item.match}</code>
+                ${item.reason ? html`<div class="rule-hint" style=${{ color: 'var(--cfg)' }}>
+                  <${Icon} name="alert-triangle" size=${12} /> ${item.reason}
+                </div>` : null}
+                ${(item.samples || []).length
+                  ? html`<div class="ai-dryrun-samples">
+                      ${item.samples.map((s) => html`<div class="small">
+                        <span style=${{ color: 'var(--t3)' }}>${s.time} [${s.level}]</span> ${s.text}
+                      </div>`)}
+                    </div>`
+                  : null}
+              </div>`;
+            })}
+          </div>
+          <div class="ai-wizard-actions">
+            <button class="btn" onClick=${() => setStep(2)}>
+              <${Icon} name="arrow-left" size=${14} />返回修改草案
+            </button>
+            <div class="grow"></div>
+            <button class="btn btn-primary" onClick=${() => setStep(4)}>
+              试跑已核对，下一步确认写回<${Icon} name="arrow-right" size=${14} />
             </button>
           </div>
         <//>`
       : null}
   `;
 
-  const stepThree = html`
+  const stepFour = html`
     ${result
       ? html`<${Card}
           title="确认写回"
           icon="clipboard-check"
           sub=${`下列 ${chosen.length} 条规则将写入「${result.profile_name}」，写入前会再备份原文件`}
         >
+          ${dryRunResult && !dryRunResult.summary.safe
+            ? html`<div class="notice danger" style=${{ marginBottom: '12px' }}>
+                <${Icon} name="alert-triangle" size=${15} />
+                <div class="grow">试跑曾发现风险规则，你已核对并决定继续写回。请再次确认下列清单无误。</div>
+              </div>`
+            : null}
           ${result.truncated
             ? html`<div class="notice danger" style=${{ marginBottom: '12px' }}>
                 <${Icon} name="alert-triangle" size=${15} />
@@ -3135,8 +3256,8 @@ function AIPage({ notify }) {
             </div>`)}
           </div>
           <div class="ai-wizard-actions">
-            <button class="btn" onClick=${() => setStep(2)}>
-              <${Icon} name="arrow-left" size=${14} />返回修改草案
+            <button class="btn" onClick=${() => setStep(3)}>
+              <${Icon} name="arrow-left" size=${14} />返回试跑结果
             </button>
             <div class="grow"></div>
             <button class="btn btn-primary" onClick=${applyDraft} disabled=${applying}>
@@ -3152,6 +3273,7 @@ function AIPage({ notify }) {
     ${step === 1 ? stepOne : null}
     ${step === 2 ? stepTwo : null}
     ${step === 3 ? stepThree : null}
+    ${step === 4 ? stepFour : null}
   </div>`;
 }
 

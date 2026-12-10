@@ -680,15 +680,10 @@ def analyze(profile_id: str, log_path: str, mode: str | None = None) -> dict:
     }
 
 
-def apply_rules(profile_id: str, rules: list[dict]) -> dict:
-    """把用户确认过的规则列表整体写回规则文件。
-
-    Args:
-        rules: 界面勾选后的完整列表（不是增量）。前端负责把「保留的现有规则」
-            一并带上，这样写盘结果与界面上看到的完全一致。
-    """
+def clean_rules(rules: list[dict], empty_hint: str = '没有勾选任何规则') -> list[dict]:
+    """校验并规范化界面回传的规则列表，供试跑与写回共用。"""
     if not isinstance(rules, list) or not rules:
-        raise AIAnalysisError('没有勾选任何规则，未做修改')
+        raise AIAnalysisError(empty_hint)
 
     cleaned: list[dict] = []
     seen: set[str] = set()
@@ -731,5 +726,109 @@ def apply_rules(profile_id: str, rules: list[dict]) -> dict:
             'hits': hits,
             'hint': str(item.get('hint') or '').strip(),
         })
+    return cleaned
 
+
+def dry_run(profile_id: str, log_path: str, rules: list[dict]) -> dict:
+    """在真实日志上试跑「即将写回的规则集」，不写任何文件。
+
+    与 analyze 阶段的差异：analyze 用「现有规则」的 ignore 判断草案是否误伤；
+    试跑用候选规则集自身的 ignore 规则作为误伤基准，模拟写回后的真实运行效果。
+    逐条给出命中数、误伤比例、命中样例与试跑判定，并汇总是否建议写回。
+    """
+    cleaned = clean_rules(rules, '没有勾选任何规则，无法试跑')
+    profile = log_rules.get_profile(profile_id)
+    records, files, truncated = log_rules.load_records(log_path, profile.get('probe'))
+
+    # 关键：用候选规则集自身的 ignore 规则做误伤基准（写回后真正生效的规则）
+    ignore_patterns = [
+        _compile(rule['match']) for rule in cleaned if rule['level'] == 'ignore'
+    ]
+
+    results: list[dict] = []
+    for rule in cleaned:
+        try:
+            evaluated = evaluate_rule(rule, records, ignore_patterns)
+        except ValueError as exc:
+            results.append({
+                **rule,
+                'level_label': log_rules.LEVEL_LABEL.get(rule['level'], rule['level']),
+                'action_label': log_rules.ACTION_LABEL.get(rule['action'], rule['action']),
+                'hits': 0, 'samples': [], 'overlap_ratio': 0.0,
+                'verdict': 'error', 'verdict_label': '规则错误',
+                'reason': str(exc),
+            })
+            continue
+        hits = evaluated['hits']
+        ratio = round(evaluated['overlap_ratio'], 3)
+        if rule['level'] == 'ignore':
+            # ignore 规则本身就是「命中即放行」，不计误伤（否则它总会命中自己）
+            verdict, verdict_label, reason = 'pass', '正常', ''
+        elif hits <= 0:
+            verdict, verdict_label = 'miss', '未命中'
+            reason = '在当前日志上一次都没命中，写回后这条规则不会触发'
+        elif ratio >= 0.6:
+            verdict, verdict_label = 'risk', '误伤风险'
+            reason = f'命中行里 {int(round(ratio * 100))}% 已被本规则集的 ignore 命中，可能误伤正常输出'
+        else:
+            verdict, verdict_label = 'pass', '正常'
+            reason = ''
+        results.append({
+            **rule,
+            'level_label': log_rules.LEVEL_LABEL.get(rule['level'], rule['level']),
+            'action_label': log_rules.ACTION_LABEL.get(rule['action'], rule['action']),
+            'hits': hits, 'samples': evaluated['samples'], 'overlap_ratio': ratio,
+            'verdict': verdict, 'verdict_label': verdict_label, 'reason': reason,
+        })
+
+    order = {'risk': 0, 'error': 1, 'miss': 2, 'pass': 3}
+    results.sort(key=lambda entry: order.get(entry['verdict'], 9))
+
+    counts = {'pass': 0, 'risk': 0, 'miss': 0, 'error': 0}
+    for entry in results:
+        counts[entry['verdict']] = counts.get(entry['verdict'], 0) + 1
+
+    run_log = [
+        {'level': 'info', 'message': f'规则集：{profile["name"]}（{profile["id"]}）'},
+        {'level': 'info', 'message': f'试跑日志：{len(files)} 个文件 / {len(records)} 条记录'},
+        {'level': 'info', 'message': f'候选规则：{len(cleaned)} 条（含 {sum(1 for r in cleaned if r["level"] == "ignore")} 条 ignore 作为误伤基准）'},
+        {'level': 'info', 'message': f'试跑结果：正常 {counts["pass"]} / 误伤风险 {counts["risk"]} / 未命中 {counts["miss"]} / 错误 {counts["error"]}'},
+    ]
+    for entry in results:
+        if entry['verdict'] in ('risk', 'miss', 'error'):
+            run_log.append({
+                'level': 'warn',
+                'message': f'{entry["verdict_label"]} {entry["id"]}：{entry["reason"]}',
+            })
+    if counts['risk'] or counts['error']:
+        run_log.append({'level': 'warn', 'message': '存在风险规则，请逐条核对后再决定是否写回'})
+    else:
+        run_log.append({'level': 'ok', 'message': '试跑通过，人工确认无误后可写回规则文件'})
+
+    return {
+        'profile_id': profile['id'],
+        'profile_name': profile['name'],
+        'log_path': str(log_path),
+        'log': {
+            'files': len(files), 'records': len(records),
+            'truncated': truncated,
+            'file_names': [path.name for path in files[:8]],
+        },
+        'results': results,
+        'run_log': run_log,
+        'summary': {
+            'total': len(results), **counts,
+            'safe': counts['risk'] == 0 and counts['error'] == 0,
+        },
+    }
+
+
+def apply_rules(profile_id: str, rules: list[dict]) -> dict:
+    """把用户确认过的规则列表整体写回规则文件。
+
+    Args:
+        rules: 界面勾选后的完整列表（不是增量）。前端负责把「保留的现有规则」
+            一并带上，这样写盘结果与界面上看到的完全一致。
+    """
+    cleaned = clean_rules(rules, '没有勾选任何规则，未做修改')
     return log_rules.replace_rules(profile_id, cleaned)

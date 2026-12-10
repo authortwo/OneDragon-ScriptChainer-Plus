@@ -186,6 +186,73 @@ class EvaluateTests(unittest.TestCase):
             )
 
 
+class DryRunTests(unittest.TestCase):
+    """试跑用候选规则集自身的 ignore 作为误伤基准，并逐条给出判定。"""
+
+    def _run(self, rules, records):
+        with mock.patch.object(log_rules, 'get_profile', return_value={
+            'id': 'p', 'name': '测试规则集', 'probe': None,
+        }), mock.patch.object(log_rules, 'load_records', return_value=(
+            records, [Path('a.log')], False,
+        )):
+            return ai_analyzer.dry_run('p', 'D:/logs', rules)
+
+    def test_pass_risk_miss_verdicts(self):
+        # 候选集里「推送成功」是 ignore，命中它的失败规则应判为误伤风险
+        rules = [
+            {'id': 'ok', 'name': '真失败', 'level': 'task', 'action': 'stop_task',
+             'match': '执行失败', 'hint': ''},
+            {'id': 'risky', 'name': '误伤正常输出', 'level': 'task', 'action': 'stop_task',
+             'match': '推送成功', 'hint': ''},
+            {'id': 'missed', 'name': '从不出现', 'level': 'task', 'action': 'stop_task',
+             'match': '绝不出现的文本', 'hint': ''},
+            {'id': 'ign', 'name': '忽略推送', 'level': 'ignore', 'action': 'continue',
+             'match': '推送成功', 'hint': ''},
+        ]
+        records = [
+            _record('指令执行失败'),
+            _record('推送成功'),
+            _record('推送成功'),
+        ]
+        payload = self._run(rules, records)
+        by_id = {r['id']: r for r in payload['results']}
+        self.assertEqual(by_id['ok']['verdict'], 'pass')
+        self.assertEqual(by_id['ok']['hits'], 1)
+        self.assertEqual(by_id['risky']['verdict'], 'risk')
+        self.assertEqual(by_id['risky']['hits'], 2)
+        self.assertEqual(by_id['missed']['verdict'], 'miss')
+        self.assertEqual(by_id['ign']['verdict'], 'pass')  # ignore 自身不参与误伤统计
+        self.assertFalse(payload['summary']['safe'])
+        self.assertEqual(payload['summary']['risk'], 1)
+
+    def test_risk_when_overlap_high(self):
+        # ignore 规则与失败规则命中同一批日志 → 该失败规则判为误伤风险
+        rules = [
+            {'id': 'ign', 'name': '忽略', 'level': 'ignore', 'action': 'continue', 'match': '重试'},
+            {'id': 'bad', 'name': '失败', 'level': 'task', 'action': 'stop_task', 'match': '重试'},
+        ]
+        records = [_record('重试中'), _record('重试中'), _record('重试')]
+        payload = self._run(rules, records)
+        bad = next(r for r in payload['results'] if r['id'] == 'bad')
+        self.assertEqual(bad['verdict'], 'risk')
+        self.assertGreaterEqual(bad['overlap_ratio'], 0.6)
+        self.assertFalse(payload['summary']['safe'])
+
+    def test_clean_rules_validation(self):
+        with self.assertRaises(ai_analyzer.AIAnalysisError):
+            ai_analyzer.clean_rules([])
+        with self.assertRaises(ai_analyzer.AIAnalysisError):
+            ai_analyzer.clean_rules([{'id': 'x', 'match': '([', 'level': 'task'}])
+
+    def test_missing_log_path_raises(self):
+        with mock.patch.object(log_rules, 'get_profile', return_value={'id': 'p', 'name': 'p'}), \
+             mock.patch.object(log_rules, 'load_records', side_effect=log_rules.RuleFileError('无日志')):
+            with self.assertRaises(log_rules.RuleFileError):
+                ai_analyzer.dry_run('p', 'no-such-path', [
+                    {'id': 'x', 'match': 'x', 'level': 'task', 'action': '', 'name': ''},
+                ])
+
+
 class _FakeConfig:
     has_api_key = True
     api_key = 'fake'

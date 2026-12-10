@@ -270,6 +270,14 @@ class AIApplyRequest(BaseModel):
     rules: list[AIRuleItem]
 
 
+class AIDryRunRequest(BaseModel):
+    """把勾选的规则集在真实日志上试跑，不写任何文件。"""
+
+    profile_id: str
+    log_path: str
+    rules: list[AIRuleItem]
+
+
 class _Runtime:
     """由 GUI 拉起的运行子进程。"""
 
@@ -1413,6 +1421,19 @@ def create_app(on_theme_change=None) -> FastAPI:
             raise HTTPException(status_code=400, detail='AI 分析未启用，请先在设置里打开开关')
         try:
             return ai_analyzer.analyze(body.profile_id, body.log_path, body.mode)
+        except log_rules.RuleFileError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ai_analyzer.AIAnalysisError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post('/api/ai/dryrun')
+    def dryrun_ai_rules(body: AIDryRunRequest) -> dict:
+        """把勾选的规则集在真实日志上试跑，产出命中/误伤报告，不写任何文件。"""
+        try:
+            return ai_analyzer.dry_run(
+                body.profile_id, body.log_path,
+                [item.model_dump() for item in body.rules],
+            )
         except log_rules.RuleFileError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ai_analyzer.AIAnalysisError as exc:
