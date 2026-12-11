@@ -63,7 +63,54 @@ def _retry(action, timeout: float, interval: float = 0.5):
 
 
 def _move(source: Path, target: Path, timeout: float = MOVE_TIMEOUT) -> None:
-    _retry(lambda: shutil.move(str(source), str(target)), timeout)
+    """把 source 搬到 target，可重试且不会留下半成品。
+
+    直接 ``shutil.move`` 有两个坑：目标目录已存在时它会把源搬进目标里形成
+    ``.runtime.bak/.runtime`` 这种嵌套；rename 失败后它改用 copytree，复制到
+    一半失败会在目标位置留下残骸，重试时因为「目标已存在」永远失败。真实
+    环境里杀毒软件扫描会让 rename 短暂失败，于是安装目录最后只剩 .bak。
+    这里先试同盘 rename（原子），失败则复制到 ``*.moving`` 临时名再改名。
+    """
+    source = Path(source)
+    target = Path(target)
+
+    def action() -> None:
+        if not source.exists():
+            if target.exists():
+                return
+            raise RuntimeError(f'源文件不存在：{source}')
+        if target.exists():
+            raise RuntimeError(f'目标已存在，无法替换：{target}')
+        try:
+            os.rename(source, target)
+            return
+        except OSError:
+            pass
+
+        tmp = target.with_name(f'{target.name}.moving')
+        try:
+            if tmp.exists():
+                _remove(tmp, timeout=10.0)
+            if source.is_dir():
+                shutil.copytree(source, tmp)
+            else:
+                shutil.copy2(source, tmp)
+            os.rename(tmp, target)
+        except OSError:
+            try:
+                if tmp.exists():
+                    _remove(tmp, timeout=5.0)
+            except OSError:
+                pass
+            raise
+
+        # 源已经完整复制过去了，删不掉只影响清理，不能因此判定替换失败
+        try:
+            _remove(source, timeout=10.0)
+        except OSError:
+            pass
+
+    _retry(action, timeout)
 
 
 def _remove(path: Path, timeout: float = REMOVE_TIMEOUT) -> None:
@@ -184,7 +231,7 @@ def run_job(job_path: str | Path) -> int:
                 _move(Path(item['source']), Path(item['target']))
                 _log_line(log_path, f"已替换 {item['target']}")
             replaced = True
-        except OSError as e:
+        except (OSError, RuntimeError) as e:
             _log_line(log_path, f'替换失败：{e}')
 
     if replaced:
@@ -205,8 +252,20 @@ def run_job(job_path: str | Path) -> int:
                 if backup.exists():
                     _move(backup, target)
                 _log_line(log_path, f"已回滚 {item['target']}")
-            except OSError as e:
+            except (OSError, RuntimeError) as e:
                 _log_line(log_path, f'回滚失败：{e}')
+        # 没进 moved 的项，备份位置可能留有复制残渣；原文件还在，直接清掉
+        moved_ids = {id(item) for item in moved}
+        for item in items:
+            if id(item) in moved_ids:
+                continue
+            backup = Path(item['backup'])
+            try:
+                if backup.exists():
+                    _remove(backup)
+                    _log_line(log_path, f"清理残渣 {backup}")
+            except OSError as e:
+                _log_line(log_path, f'清理残渣失败：{e}')
 
     for legacy in ('OneDragon ScriptChainer Runner.exe', 'OneDragon ScriptChainer.exe'):
         legacy_path = work_dir / legacy
@@ -223,7 +282,7 @@ def run_job(job_path: str | Path) -> int:
                 try:
                     _move(backup, Path(item['target']))
                     _log_line(log_path, '已从备份恢复主程序')
-                except OSError as e:
+                except (OSError, RuntimeError) as e:
                     _log_line(log_path, f'恢复主程序失败：{e}')
 
     if replaced:

@@ -125,6 +125,42 @@ class InstallerJobTest(unittest.TestCase):
         update_installer.run_job(job_path)
         self.start_mock.assert_called_once()
 
+    def test_move_never_nests_into_existing_backup(self) -> None:
+        source = self.work / 'src_dir'
+        source.mkdir()
+        (source / 'f.txt').write_text('payload', encoding='utf-8')
+        target = self.work / 'dst_dir'
+        target.mkdir()
+
+        # 目标已存在时必须直接报错，不能像 shutil.move 那样把源塞进目标里
+        with self.assertRaises(RuntimeError):
+            update_installer._move(source, target)
+        self.assertFalse((target / 'src_dir').exists())
+        self.assertTrue((source / 'f.txt').exists())
+
+    def test_move_retries_rename_and_leaves_no_residue(self) -> None:
+        source = self.work / 'src_dir'
+        source.mkdir()
+        (source / 'f.txt').write_text('payload', encoding='utf-8')
+        target = self.work / 'dst_dir'
+
+        real_rename = update_installer.os.rename
+        calls = {'n': 0}
+
+        def flaky_rename(src, dst):
+            # 杀毒扫描期间 rename 会短暂失败，复制兜底要能走通
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise PermissionError('被占用')
+            return real_rename(src, dst)
+
+        with mock.patch.object(update_installer.os, 'rename', flaky_rename):
+            update_installer._move(source, target)
+
+        self.assertEqual((target / 'f.txt').read_text(encoding='utf-8'), 'payload')
+        self.assertFalse(source.exists())
+        self.assertFalse((self.work / 'dst_dir.moving').exists())
+
     @unittest.skipUnless(sys.platform == 'win32', 'Windows 进程创建标志')
     def test_start_job_uses_detached_flags(self) -> None:
         job_path = self._write_job([self.stage / EXE_NAME])
