@@ -121,6 +121,12 @@ class ScriptChainerLauncher(ExeLauncher):
             default=None,
             help="离线回放历史日志，用同一套规则重新判定（配合 --chain / --debug-index）",
         )
+        parser.add_argument(
+            "--apply-update",
+            type=str,
+            default=None,
+            help="内部参数：执行自动更新替换任务（job.json 路径）",
+        )
 
     @staticmethod
     def _detach_console() -> None:
@@ -280,6 +286,13 @@ class ScriptChainerLauncher(ExeLauncher):
 
     def main(self, args) -> None:
         """执行主要逻辑，常驻调度与计划模式不进入 GUI 分支。"""
+        apply_update = getattr(args, 'apply_update', None)
+        if isinstance(apply_update, str) and apply_update:
+            from script_chainer.services.update_installer import main as apply_update_main
+
+            self._detach_console()
+            sys.exit(apply_update_main(['--apply-update', apply_update]))
+
         if args.version:
             self.show_version()
 

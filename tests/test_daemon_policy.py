@@ -221,6 +221,7 @@ class DaemonElevationTest(unittest.TestCase):
         args.deadline_at = None
         args.report_json = None
         args.report_text = None
+        args.apply_update = None
         for key, value in overrides.items():
             setattr(args, key, value)
         return args

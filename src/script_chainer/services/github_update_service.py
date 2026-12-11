@@ -25,11 +25,6 @@ if TYPE_CHECKING:
     from script_chainer.context.script_chainer_context import ScriptChainerContext
 
 APP_EXE_NAMES = ('OneDragon ScriptChainer Plus.exe',)
-LEGACY_EXE_NAMES = (
-    'OneDragon ScriptChainer Runner.exe',
-    'OneDragon ScriptChainer.exe',
-)
-"""旧版本遗留的独立运行器与旧主程序名，升级时清理。"""
 RELEASE_ZIP_PREFIX = 'OneDragon-ScriptChainer-Plus'
 UPDATE_DIR_NAME = 'github_update'
 RUNTIME_DIR_NAME = '.runtime'
@@ -126,8 +121,7 @@ class GithubUpdateService:
             update_items = self._get_update_items(stage_dir)
             if not update_items:
                 raise RuntimeError(gt('更新包中没有可替换文件'))
-            script_path = self._write_apply_script(work_dir, update_dir, update_items)
-            self._start_apply_script(script_path, work_dir)
+            self._start_installer(work_dir, update_dir, update_items)
 
         return ResourceDownloadSpec(
             resource_id='script_chainer',
@@ -514,253 +508,24 @@ class GithubUpdateService:
                 items.append(item_path)
         return items
 
-    def _write_apply_script(
+    def _start_installer(
         self,
         work_dir: Path,
         update_dir: Path,
         update_items: list[Path],
-    ) -> Path:
-        """生成替换脚本。
+    ) -> None:
+        """写出替换任务并用本程序自己的 --apply-update 入口启动替换进程。
 
-        脚本要处理的关键情况：
-        - 界面进程可能因为托盘或单实例锁迟迟不退，必须等它真正退出再动文件；
-        - 目录替换必须原子完成（用 Directory.Move），不能像 Move-Item 那样
-          先建目标目录再逐个搬文件，失败后会留下空目录和半套文件；
-        - 替换失败要回滚到旧版本，并且无论成败都把程序重新拉起来。
+        不再依赖外部 shell 脚本：脚本方式在部分机器上会被安全软件或父进程的
+        作业对象拦掉，表现为「下载完成但程序没有重启」。替换逻辑在进程内，
+        等待退出、备份、回滚、重启都能写日志、可测试。
         """
-        log_file = work_dir / '.log' / 'apply_update.log'
-        log_file.parent.mkdir(parents=True, exist_ok=True)
+        from script_chainer.services import update_installer
 
-        lines = [
-            "$ErrorActionPreference = 'Stop'",
-            f'$ProcessIdToWait = {os.getpid()}',
-            f'$CurrentExe = {self._ps_quote(sys.executable)}',
-            f'$WorkDir = {self._ps_quote(str(work_dir))}',
-            f'$UpdateDir = {self._ps_quote(str(update_dir))}',
-            f'$LogFile = {self._ps_quote(str(log_file))}',
-            '',
-            'function Write-Log([string]$Message) {',
-            '    try {',
-            "        $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message",
-            '        Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8',
-            '    } catch {}',
-            '}',
-            '',
-            'function Test-Locked([string]$Path) {',
-            '    if (-not (Test-Path -LiteralPath $Path)) { return $false }',
-            '    try {',
-            '        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)',
-            '        $stream.Close()',
-            '        return $false',
-            '    } catch { return $true }',
-            '}',
-            '',
-            'function Move-WithRetry([string]$Source, [string]$Target, [bool]$IsDir, [int]$TimeoutSeconds) {',
-            '    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)',
-            '    while ($true) {',
-            '        try {',
-            '            if ($IsDir) { [System.IO.Directory]::Move($Source, $Target) }',
-            '            else { [System.IO.File]::Move($Source, $Target) }',
-            '            return',
-            '        } catch {',
-            '            if ((Get-Date) -ge $deadline) { throw }',
-            '            Start-Sleep -Milliseconds 500',
-            '        }',
-            '    }',
-            '}',
-            '',
-            'function Remove-WithRetry([string]$Path, [bool]$IsDir, [int]$TimeoutSeconds) {',
-            '    if (-not (Test-Path -LiteralPath $Path)) { return }',
-            '    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)',
-            '    while ($true) {',
-            '        try {',
-            '            if ($IsDir) { Remove-Item -LiteralPath $Path -Recurse -Force }',
-            '            else { [System.IO.File]::Delete($Path) }',
-            '            return',
-            '        } catch {',
-            '            if ((Get-Date) -ge $deadline) { throw }',
-            '            Start-Sleep -Milliseconds 500',
-            '        }',
-            '    }',
-            '}',
-            '',
-            '$Items = @(',
-        ]
-        for index, item_path in enumerate(update_items):
-            target_path = work_dir / item_path.name
-            backup_path = work_dir / f'{item_path.name}.bak'
-            is_dir = '$true' if item_path.is_dir() else '$false'
-            tail = ',' if index < len(update_items) - 1 else ''
-            lines.append(
-                '    [pscustomobject]@{ '
-                f'Source = {self._ps_quote(str(item_path))}; '
-                f'Target = {self._ps_quote(str(target_path))}; '
-                f'Backup = {self._ps_quote(str(backup_path))}; '
-                f'IsDir = {is_dir} }}{tail}'
-            )
-        lines.extend([
-            ')',
-            '',
-            "Write-Log '=== 开始应用更新 ==='",
-            '# 等界面进程真正退出，否则 exe 与 .runtime 一直被占用',
-            '$deadline = (Get-Date).AddSeconds(180)',
-            'while ($true) {',
-            '    $alive = $false',
-            '    try { $null = Get-Process -Id $ProcessIdToWait -ErrorAction Stop; $alive = $true } catch { $alive = $false }',
-            '    if (-not $alive) { break }',
-            '    if ((Get-Date) -ge $deadline) { Write-Log "等待进程退出超时"; break }',
-            '    Start-Sleep -Milliseconds 500',
-            '}',
-            'Write-Log "界面进程已退出"',
-            'Start-Sleep -Milliseconds 800',
-            '',
-            '# 主程序仍被占用（例如后台调度还没退）时先不动任何文件，避免装成半套',
-            '$lockDeadline = (Get-Date).AddSeconds(180)',
-            'while ($true) {',
-            '    $locked = $false',
-            '    foreach ($item in $Items) {',
-            '        if ((-not $item.IsDir) -and (Test-Locked $item.Target)) { $locked = $true }',
-            '    }',
-            '    if (-not $locked) { break }',
-            '    if ((Get-Date) -ge $lockDeadline) { Write-Log "主程序仍被占用，继续尝试替换"; break }',
-            '    Start-Sleep -Milliseconds 500',
-            '}',
-            '',
-            '$missing = @()',
-            'foreach ($item in $Items) {',
-            '    if (-not (Test-Path -LiteralPath $item.Source)) { $missing += $item.Source }',
-            '}',
-            '',
-            '$replaced = $false',
-            '$moved = @()',
-            'if ($missing.Count -gt 0) {',
-            '    Write-Log ("更新包缺少文件：" + ($missing -join ", "))',
-            '} else {',
-            '    try {',
-            '        foreach ($item in $Items) {',
-            '            if (Test-Path -LiteralPath $item.Backup) { Remove-WithRetry $item.Backup $item.IsDir 30 }',
-            '            if (Test-Path -LiteralPath $item.Target) {',
-            '                Move-WithRetry $item.Target $item.Backup $item.IsDir 60',
-            '                $moved += $item',
-            '                Write-Log ("已备份 " + $item.Target)',
-            '            }',
-            '        }',
-            '        foreach ($item in $Items) {',
-            '            Move-WithRetry $item.Source $item.Target $item.IsDir 60',
-            '            Write-Log ("已替换 " + $item.Target)',
-            '        }',
-            '        $replaced = $true',
-            '    } catch {',
-            '        Write-Log ("替换失败：" + $_.Exception.Message)',
-            '    }',
-            '}',
-            '',
-            'if ($replaced) {',
-            '    foreach ($item in $Items) {',
-            '        try { if (Test-Path -LiteralPath $item.Backup) { Remove-WithRetry $item.Backup $item.IsDir 30 } } catch { Write-Log ("清理备份失败：" + $_.Exception.Message) }',
-            '    }',
-            '} else {',
-            '    foreach ($item in $moved) {',
-            '        try {',
-            '            if (Test-Path -LiteralPath $item.Target) { Remove-WithRetry $item.Target $item.IsDir 30 }',
-            '            if (Test-Path -LiteralPath $item.Backup) { Move-WithRetry $item.Backup $item.Target $item.IsDir 60 }',
-            '            Write-Log ("已回滚 " + $item.Target)',
-            '        } catch {',
-            '            Write-Log ("回滚失败：" + $_.Exception.Message)',
-            '        }',
-            '    }',
-            '}',
-        ])
-        # 早期版本单独发布过运行器，合并后升级时一并清理，避免残留旧 exe
-        for legacy_name in LEGACY_EXE_NAMES:
-            lines.append(
-                f"try {{ Remove-Item -LiteralPath {self._ps_quote(str(work_dir / legacy_name))} "
-                '-Force -ErrorAction SilentlyContinue } catch {}'
-            )
-        lines.extend([
-            '',
-            '# 无论成败都把程序拉起来，避免用户面对一个没有主程序的目录',
-            'if (-not (Test-Path -LiteralPath $CurrentExe)) {',
-            '    foreach ($item in $Items) {',
-            '        if ((-not $item.IsDir) -and (Test-Path -LiteralPath $item.Backup)) {',
-            '            try { Move-WithRetry $item.Backup $item.Target $false 30; Write-Log "已从备份恢复主程序" } catch { Write-Log ("恢复主程序失败：" + $_.Exception.Message) }',
-            '        }',
-            '    }',
-            '}',
-            '# 先把备份和更新目录清干净，避免程序启动时文件仍被占用或扫描中',
-            'if ($replaced) {',
-            '    try { Remove-WithRetry $UpdateDir $true 30 } catch { Write-Log ("清理更新目录失败：" + $_.Exception.Message) }',
-            '}',
-            '',
-            'Start-Sleep -Seconds 2',
-            '# 启动并确认存活：刚替换完文件时偶发启动失败，重试几次兜底',
-            '$started = $null',
-            'for ($attempt = 1; $attempt -le 3; $attempt++) {',
-            '    $started = $null',
-            '    try {',
-            '        $started = Start-Process -FilePath $CurrentExe -WorkingDirectory $WorkDir -PassThru',
-            '        Write-Log ("已启动程序 pid=" + $started.Id + " 第" + $attempt + "次")',
-            '    } catch {',
-            '        Write-Log ("启动程序失败：" + $_.Exception.Message)',
-            '    }',
-            '    if ($null -eq $started) { Start-Sleep -Seconds 2; continue }',
-            '    Start-Sleep -Seconds 3',
-            '    if (Get-Process -Id $started.Id -ErrorAction SilentlyContinue) { Write-Log "程序已就绪"; break }',
-            '    Write-Log "程序启动后退出，准备重试"',
-            '    Start-Sleep -Seconds 2',
-            '}',
-            '# 三次都没起来时改用 WMI 拉起，绕过父进程退出时的句柄继承问题',
-            'if ($null -eq $started -or -not (Get-Process -Id $started.Id -ErrorAction SilentlyContinue)) {',
-            '    try {',
-            '        $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = (\'"\' + $CurrentExe + \'"\'); CurrentDirectory = $WorkDir }',
-            '        Write-Log ("WMI 启动返回 " + $result.ReturnValue + " pid=" + $result.ProcessId)',
-            '    } catch {',
-            '        Write-Log ("WMI 启动失败：" + $_.Exception.Message)',
-            '    }',
-            '}',
-            "Write-Log '=== 结束 ==='",
-        ])
-
-        script_path = update_dir / 'apply_update.ps1'
-        # 脚本含中文日志，必须带 BOM 写入，否则默认按 ANSI 解析会乱码；
-        # newline='' 防止 Windows 下把 \r\n 再翻译成 \r\n\r\n
-        script_path.write_text(
-            '\ufeff' + '\r\n'.join(lines) + '\r\n', encoding='utf-8', newline='',
+        job_path = update_installer.write_job(
+            work_dir, update_dir, update_items, sys.executable,
         )
-        return script_path
-
-    def _start_apply_script(self, script_path: Path, work_dir: Path) -> None:
-        """启动替换脚本。
-
-        脚本必须在界面进程退出后继续存活，因此尽量脱离父进程的作业对象：
-        有些启动方式（计划任务、部分启动器）会把子进程放进带 kill-on-close
-        的 job 里，界面一退出脚本就被一起杀掉，表现为「更新完没反应」。
-        """
-        base_flags = subprocess.CREATE_NO_WINDOW
-        # 注意：不能加 DETACHED_PROCESS，PowerShell 在没有控制台时 -File 会直接退出，
-        # 表现为脚本根本没执行（日志里连「开始应用更新」都没有）。
-        breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0x01000000)
-        argv = [
-            'powershell',
-            '-NoProfile',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            str(script_path),
-        ]
-        for flags in (base_flags | breakaway, base_flags):
-            try:
-                subprocess.Popen(
-                    argv, cwd=str(work_dir), creationflags=flags, close_fds=True,
-                )
-                return
-            except OSError:
-                # job 不允许 breakaway 时 CreateProcess 会失败，退回普通启动
-                continue
-        raise RuntimeError(gt('无法启动更新替换脚本'))
-
-    def _ps_quote(self, value: str) -> str:
-        return "'" + value.replace("'", "''") + "'"
+        update_installer.start_job(job_path, sys.executable)
 
     def _is_relative_to(self, path: Path, parent: Path) -> bool:
         try:

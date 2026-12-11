@@ -1,26 +1,28 @@
-"""自动更新替换脚本与退出流程测试。
+"""自动更新替换器与退出流程测试。
 
 覆盖两个真实踩过的坑：
-- 界面进程不退出时 exe/.runtime 被占用，替换脚本只能回滚，用户看到「更新完没反应」；
-- 替换脚本用 Move-Item 搬目录，失败后会留下空 .runtime.bak 和没有主程序的安装目录。
+- 界面进程不退出时 exe/.runtime 被占用，替换只能回滚，用户看到「更新完没反应」；
+- 搬目录非原子，失败后会留下空 .runtime.bak 和没有主程序的安装目录。
+
+替换逻辑现在是程序自带的 ``--apply-update`` 入口（update_installer），不再依赖
+外部 PowerShell 脚本——脚本方式在真实安装环境里根本没被执行。
 """
 
-import os
+import json
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from script_chainer.services.github_update_service import GithubUpdateService
+from script_chainer.services import update_installer
 from script_chainer.webui import server
 
 EXE_NAME = 'OneDragon ScriptChainer Plus.exe'
 
 
-class ApplyScriptTest(unittest.TestCase):
+class InstallerJobTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.work = Path(self._tmp.name)
@@ -37,45 +39,105 @@ class ApplyScriptTest(unittest.TestCase):
         (self.stage / '.runtime').mkdir()
         (self.stage / '.runtime' / 'a.pyd').write_text('new', encoding='utf-8')
 
-        self.service = GithubUpdateService.__new__(GithubUpdateService)
+        # 替换流程里有等待与节流 sleep，测试里不需要真等
+        patcher = mock.patch.object(update_installer.time, 'sleep', lambda *_: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def _script(self) -> str:
-        items = [self.stage / EXE_NAME, self.stage / '.runtime']
-        path = self.service._write_apply_script(self.work, self.update_dir, items)
-        return path.read_text(encoding='utf-8-sig')
+        self.start_app = mock.patch.object(update_installer, '_start_app', return_value=True)
+        self.start_mock = self.start_app.start()
+        self.addCleanup(self.start_app.stop)
 
-    def test_script_waits_for_process_and_uses_atomic_move(self) -> None:
-        text = self._script()
-        self.assertIn('Get-Process -Id $ProcessIdToWait', text)
-        self.assertIn('[System.IO.Directory]::Move', text)
-        self.assertIn('[System.IO.File]::Move', text)
-        # 旧实现用 Move-Item 搬目录，会先建目标目录再逐个搬文件，失败留空目录
-        self.assertNotIn('Move-Item -LiteralPath $Target -Destination $Backup', text)
+    def _write_job(self, items: list[Path]) -> Path:
+        return update_installer.write_job(
+            self.work, self.update_dir, items, str(self.work / EXE_NAME), parent_pid=0,
+        )
 
-    def test_script_always_restarts_program(self) -> None:
-        text = self._script()
-        self.assertIn('Start-Process -FilePath $CurrentExe', text)
-        # 失败分支也要拉起程序，不能只在成功分支里重启
-        self.assertLess(text.index('已回滚'), text.index('Start-Process -FilePath $CurrentExe'))
+    def _log(self) -> str:
+        log_path = self.work / '.log' / 'apply_update.log'
+        return log_path.read_text(encoding='utf-8') if log_path.exists() else ''
 
-    def test_script_rolls_back_on_failure(self) -> None:
-        text = self._script()
-        self.assertIn('替换失败', text)
-        self.assertIn('回滚失败', text)
+    def test_job_file_describes_items(self) -> None:
+        job_path = self._write_job([self.stage / EXE_NAME, self.stage / '.runtime'])
+        job = json.loads(job_path.read_text(encoding='utf-8'))
 
-    def test_script_written_with_bom_and_crlf(self) -> None:
-        items = [self.stage / EXE_NAME]
-        path = self.service._write_apply_script(self.work, self.update_dir, items)
-        raw = path.read_bytes()
-        self.assertTrue(raw.startswith(b'\xef\xbb\xbf'))
-        self.assertIn(b'\r\n', raw)
-        # 写文件时不能把 \r\n 再翻译成 \r\n\r\n，否则每个空行都会翻倍
-        self.assertNotIn(b'\r\n\r\n\r\n', raw)
+        self.assertEqual(job['work_dir'], str(self.work))
+        self.assertEqual(job['update_dir'], str(self.update_dir))
+        self.assertEqual(job['exe'], str(self.work / EXE_NAME))
+        self.assertEqual(job['parent_pid'], 0)
 
-    def test_script_logs_to_file(self) -> None:
-        text = self._script()
-        self.assertIn('apply_update.log', text)
-        self.assertIn('Add-Content -LiteralPath $LogFile', text)
+        exe_item = job['items'][0]
+        self.assertEqual(exe_item['source'], str(self.stage / EXE_NAME))
+        self.assertEqual(exe_item['target'], str(self.work / EXE_NAME))
+        self.assertEqual(exe_item['backup'], str(self.work / f'{EXE_NAME}.bak'))
+
+    def test_replaces_files_and_cleans_up(self) -> None:
+        job_path = self._write_job([self.stage / EXE_NAME, self.stage / '.runtime'])
+        update_installer.run_job(job_path)
+
+        self.assertEqual((self.work / EXE_NAME).read_text(encoding='utf-8'), 'new-exe')
+        self.assertEqual((self.work / '.runtime' / 'a.pyd').read_text(encoding='utf-8'), 'new')
+        # 成功后不留 .bak、不留更新目录，避免安装目录里只剩备份文件
+        self.assertFalse((self.work / f'{EXE_NAME}.bak').exists())
+        self.assertFalse((self.work / '.runtime.bak').exists())
+        self.assertFalse(self.update_dir.exists())
+        self.assertIn('已替换', self._log())
+
+    def test_rolls_back_when_move_fails(self) -> None:
+        job_path = self._write_job([self.stage / EXE_NAME, self.stage / '.runtime'])
+        real_move = update_installer._move
+
+        def flaky_move(source, target, timeout=update_installer.MOVE_TIMEOUT):
+            # 备份（目标 -> .bak）放行；搬新文件时失败，回滚仍然要能走通
+            if str(source).startswith(str(self.stage)):
+                raise OSError('文件被占用')
+            return real_move(source, target, timeout)
+
+        with mock.patch.object(update_installer, '_move', flaky_move):
+            update_installer.run_job(job_path)
+
+        # 回滚后仍是旧内容，主程序不能丢
+        self.assertEqual((self.work / EXE_NAME).read_text(encoding='utf-8'), 'old-exe')
+        self.assertEqual((self.work / '.runtime' / 'a.pyd').read_text(encoding='utf-8'), 'old')
+        log_text = self._log()
+        self.assertIn('替换失败', log_text)
+        self.assertIn('已回滚', log_text)
+
+    def test_rolls_back_when_package_missing(self) -> None:
+        job_path = self._write_job([self.stage / EXE_NAME, self.stage / '.runtime'])
+        (self.stage / EXE_NAME).unlink()
+
+        update_installer.run_job(job_path)
+
+        self.assertEqual((self.work / EXE_NAME).read_text(encoding='utf-8'), 'old-exe')
+        self.assertIn('更新包缺少文件', self._log())
+
+    def test_always_restarts_program(self) -> None:
+        job_path = self._write_job([self.stage / EXE_NAME])
+        update_installer.run_job(job_path)
+        self.start_mock.assert_called_once()
+
+        # 替换失败（缺文件）时也要把程序拉起来，不能让用户对着空目录发呆
+        self.start_mock.reset_mock()
+        missing_stage = self.update_dir / 'stage2'
+        missing_stage.mkdir(parents=True)
+        job_path = self._write_job([missing_stage / EXE_NAME])
+        update_installer.run_job(job_path)
+        self.start_mock.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 进程创建标志')
+    def test_start_job_uses_detached_flags(self) -> None:
+        job_path = self._write_job([self.stage / EXE_NAME])
+        with mock.patch.object(update_installer.subprocess, 'Popen') as popen:
+            update_installer.start_job(job_path, str(self.work / EXE_NAME))
+
+        args = popen.call_args[0][0]
+        self.assertEqual(args[1:], ['--apply-update', str(job_path)])
+        flags = popen.call_args[1]['creationflags']
+        # DETACHED_PROCESS 下外部脚本不执行，内置入口用 NO_WINDOW + BREAKAWAY
+        self.assertTrue(flags & update_installer.subprocess.CREATE_NO_WINDOW)
+        self.assertTrue(flags & getattr(update_installer.subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0x01000000))
+        self.assertEqual(popen.call_args[1]['cwd'], str(self.work))
 
 
 class UpdateExitTest(unittest.TestCase):
