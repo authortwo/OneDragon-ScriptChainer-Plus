@@ -730,18 +730,34 @@ class GithubUpdateService:
         return script_path
 
     def _start_apply_script(self, script_path: Path, work_dir: Path) -> None:
-        subprocess.Popen(
-            [
-                'powershell',
-                '-NoProfile',
-                '-ExecutionPolicy',
-                'Bypass',
-                '-File',
-                str(script_path),
-            ],
-            cwd=str(work_dir),
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        """启动替换脚本。
+
+        脚本必须在界面进程退出后继续存活，因此尽量脱离父进程的作业对象：
+        有些启动方式（计划任务、部分启动器）会把子进程放进带 kill-on-close
+        的 job 里，界面一退出脚本就被一起杀掉，表现为「更新完没反应」。
+        """
+        base_flags = subprocess.CREATE_NO_WINDOW
+        # 注意：不能加 DETACHED_PROCESS，PowerShell 在没有控制台时 -File 会直接退出，
+        # 表现为脚本根本没执行（日志里连「开始应用更新」都没有）。
+        breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0x01000000)
+        argv = [
+            'powershell',
+            '-NoProfile',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            str(script_path),
+        ]
+        for flags in (base_flags | breakaway, base_flags):
+            try:
+                subprocess.Popen(
+                    argv, cwd=str(work_dir), creationflags=flags, close_fds=True,
+                )
+                return
+            except OSError:
+                # job 不允许 breakaway 时 CreateProcess 会失败，退回普通启动
+                continue
+        raise RuntimeError(gt('无法启动更新替换脚本'))
 
     def _ps_quote(self, value: str) -> str:
         return "'" + value.replace("'", "''") + "'"
