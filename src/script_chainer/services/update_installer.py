@@ -1,8 +1,15 @@
 """自动更新替换器：等界面进程退出后替换 exe / .runtime，再拉起程序。
 
-单独做成一个模块并支持 ``--apply-update <job.json>`` 入口，原因是脚本式替换
-（外部 shell）在部分机器上会被安全软件或作业对象拦掉，表现为「下载完成但
-程序没有重启」。用同一个 exe 跑替换逻辑，不依赖外部解释器，行为可测试。
+为什么要单独做成模块、还要先复制到临时目录再执行，踩过两次坑：
+
+1. 脚本式替换（外部 shell）在真实环境里根本没被执行——下载完成后既没有
+   替换也没有重启，日志一条都没有；
+2. 改成同一个 exe 跑 ``--apply-update`` 后仍然失败：PyInstaller onedir 的
+   进程是从安装目录的 ``.runtime`` 加载 DLL 的，运行中无法移动这个目录，
+   替换只能回滚，安装目录最后只剩 ``.bak``。
+
+所以现在的流程是：把 exe + ``.runtime`` 复制到临时目录，从那里启动替换进程，
+安装目录的文件对它是自由的；替换完再拉起正式程序、清理临时目录与更新目录。
 """
 from __future__ import annotations
 
@@ -11,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -20,6 +28,9 @@ WAIT_PARENT_TIMEOUT = 180.0
 MOVE_TIMEOUT = 60.0
 REMOVE_TIMEOUT = 30.0
 START_ATTEMPTS = 3
+RUNTIME_DIR_NAME = '.runtime'
+BOOTSTRAP_PREFIX = 'odsc_update_bootstrap_'
+STALE_BOOTSTRAP_SECONDS = 1800.0
 
 
 def _log_line(log_path: Path, message: str) -> None:
@@ -104,9 +115,14 @@ def _move(source: Path, target: Path, timeout: float = MOVE_TIMEOUT) -> None:
                 pass
             raise
 
-        # 源已经完整复制过去了，删不掉只影响清理，不能因此判定替换失败
+        # 源已经完整复制过去了：先原子改名再删，避免就地 rmtree 被锁文件卡住
+        # 而删掉一半（真实踩过：.runtime 被删残，程序起不来）
         try:
-            _remove(source, timeout=10.0)
+            stale = source.with_name(f'{source.name}.stale')
+            if stale.exists():
+                _remove(stale, timeout=5.0)
+            os.rename(source, stale)
+            _remove(stale, timeout=30.0)
         except OSError:
             pass
 
@@ -150,28 +166,81 @@ def write_job(
     return job_path
 
 
-def start_job(job_path: Path, exe_path: str) -> None:
-    """用当前 exe 的 ``--apply-update`` 入口启动替换进程。"""
-    flags = 0
-    if sys.platform == 'win32':
-        flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
-        flags |= getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0x01000000)
+def prepare_bootstrap(work_dir: Path, exe_path: str) -> Path:
+    """把程序复制到临时目录，返回副本目录。
+
+    安装目录的 ``.runtime`` 被正在运行的进程占用，任何从它加载起来的进程都
+    搬不动它；副本从临时目录启动，安装目录的文件才是自由的。实测复制
+    exe + .runtime 约 57MB / 3 秒，比更新本身还快。
+    """
+    exe = Path(exe_path)
+    boot = Path(tempfile.gettempdir()) / f'{BOOTSTRAP_PREFIX}{os.getpid()}_{int(time.time())}'
+    boot.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(exe, boot / exe.name)
+    runtime = work_dir / RUNTIME_DIR_NAME
+    if runtime.is_dir():
+        shutil.copytree(runtime, boot / RUNTIME_DIR_NAME)
+    return boot
+
+
+def clean_stale_bootstrap(keep: Path | None = None, max_age: float = STALE_BOOTSTRAP_SECONDS) -> None:
+    """清掉更新遗留的临时副本；删不掉就留着，不影响本次替换。
+
+    替换进程自己删不掉正在使用的副本，所以由重启后的程序（或下次更新）
+    来清；旧版本遗留的目录也会一并处理。
+    """
+    base = Path(tempfile.gettempdir())
+    deadline = time.time() - max_age
     try:
-        subprocess.Popen(
-            [exe_path, '--apply-update', str(job_path)],
-            cwd=str(job_path.parent.parent.parent),
-            creationflags=flags,
-            close_fds=True,
-        )
+        candidates = list(base.glob(f'{BOOTSTRAP_PREFIX}*'))
     except OSError:
-        # job 不允许 breakaway 时去掉该标志重试
-        flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS if sys.platform == 'win32' else 0
-        subprocess.Popen(
-            [exe_path, '--apply-update', str(job_path)],
-            cwd=str(job_path.parent.parent.parent),
-            creationflags=flags,
-            close_fds=True,
-        )
+        return
+    for path in candidates:
+        if keep is not None and path == keep:
+            continue
+        try:
+            if path.stat().st_mtime > deadline:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def _launch(exe_path: Path, job_path: Path, work_dir: Path) -> None:
+    """启动替换进程，尽量脱离父进程的控制台与作业对象。"""
+    args = [str(exe_path), '--apply-update', str(job_path)]
+    if sys.platform == 'win32':
+        breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0x01000000)
+        # 先带 breakaway，作业对象不允许时退回只隐藏窗口
+        attempts = [subprocess.CREATE_NO_WINDOW | breakaway, subprocess.CREATE_NO_WINDOW]
+    else:
+        attempts = [0]
+    last_error: OSError | None = None
+    for flags in attempts:
+        try:
+            subprocess.Popen(args, cwd=str(work_dir), creationflags=flags, close_fds=True)
+            return
+        except OSError as e:
+            last_error = e
+    raise last_error if last_error is not None else OSError('启动替换进程失败')
+
+
+def start_installer(
+    work_dir: Path,
+    update_dir: Path,
+    items: list[Path],
+    exe_path: str,
+) -> Path:
+    """写任务文件、准备临时副本并启动替换进程，返回任务文件路径。"""
+    job_path = write_job(work_dir, update_dir, items, exe_path)
+    boot = prepare_bootstrap(work_dir, exe_path)
+    _launch(boot / Path(exe_path).name, job_path, work_dir)
+    return job_path
+
+
+def start_job(job_path: Path, exe_path: str) -> None:
+    """直接用给定 exe 的 ``--apply-update`` 入口启动替换进程。"""
+    _launch(Path(exe_path), job_path, job_path.parent.parent.parent)
 
 
 def _start_app(exe_path: str, work_dir: Path, log_path: Path) -> bool:
@@ -197,6 +266,12 @@ def _start_app(exe_path: str, work_dir: Path, log_path: Path) -> bool:
     return False
 
 
+def _own_bootstrap_dir() -> Path | None:
+    """当前进程是不是从临时副本启动的，是则返回该目录。"""
+    exe = Path(sys.executable)
+    return exe.parent if exe.parent.name.startswith(BOOTSTRAP_PREFIX) else None
+
+
 def run_job(job_path: str | Path) -> int:
     """执行替换任务，返回进程退出码。"""
     job = json.loads(Path(job_path).read_text(encoding='utf-8'))
@@ -205,8 +280,10 @@ def run_job(job_path: str | Path) -> int:
     exe_path = job['exe']
     items = job.get('items') or []
     log_path = work_dir / '.log' / 'apply_update.log'
+    boot_dir = _own_bootstrap_dir()
 
     _log_line(log_path, '=== 开始应用更新 ===')
+    clean_stale_bootstrap(keep=boot_dir)
     _wait_parent_exit(int(job.get('parent_pid') or 0), WAIT_PARENT_TIMEOUT)
     _log_line(log_path, '界面进程已退出')
     time.sleep(1.0)

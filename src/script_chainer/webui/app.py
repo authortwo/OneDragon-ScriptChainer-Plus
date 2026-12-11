@@ -70,6 +70,24 @@ def restore_daemon_after_update() -> None:
         print(f'恢复常驻调度失败：{e}', file=sys.stderr)
 
 
+def clean_update_leftovers() -> None:
+    """清掉自动更新留在临时目录的程序副本。
+
+    替换进程从临时副本里运行，自己删不掉正在使用的文件，只能等新程序起来
+    之后再清；延迟一会儿，避免和正在收尾的替换进程抢文件。
+    """
+    try:
+        time.sleep(15)
+    except Exception:
+        return
+    try:
+        from script_chainer.services.update_installer import clean_stale_bootstrap
+
+        clean_stale_bootstrap(max_age=0)
+    except Exception as e:
+        print(f'清理更新临时文件失败：{e}', file=sys.stderr)
+
+
 def run_webui(browser: bool = False, debug: bool = False) -> int:
     """启动 Web GUI（单实例）。
 
@@ -126,6 +144,9 @@ def _run_webui(browser: bool = False, debug: bool = False) -> int:
 
     threading.Thread(
         target=restore_daemon_after_update, name='restore-daemon', daemon=True,
+    ).start()
+    threading.Thread(
+        target=clean_update_leftovers, name='clean-update-tmp', daemon=True,
     ).start()
 
     # 窗口关掉后界面进程继续驻留，托盘图标负责重新打开界面与退出后台服务。

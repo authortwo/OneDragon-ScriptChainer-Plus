@@ -161,6 +161,31 @@ class InstallerJobTest(unittest.TestCase):
         self.assertFalse(source.exists())
         self.assertFalse((self.work / 'dst_dir.moving').exists())
 
+    def test_bootstrap_copy_has_exe_and_runtime(self) -> None:
+        boot = update_installer.prepare_bootstrap(self.work, str(self.work / EXE_NAME))
+        try:
+            self.assertTrue((boot / EXE_NAME).exists())
+            self.assertEqual((boot / '.runtime' / 'a.pyd').read_text(encoding='utf-8'), 'old')
+        finally:
+            import shutil as _shutil
+
+            _shutil.rmtree(boot, ignore_errors=True)
+
+    def test_start_installer_runs_from_bootstrap_copy(self) -> None:
+        with mock.patch.object(update_installer.subprocess, 'Popen') as popen, \
+                mock.patch.object(update_installer, 'prepare_bootstrap') as prepare:
+            prepare.return_value = Path(tempfile.gettempdir()) / 'odsc_update_bootstrap_x'
+            job_path = update_installer.start_installer(
+                self.work, self.update_dir, [self.stage / EXE_NAME], str(self.work / EXE_NAME),
+            )
+
+        self.assertTrue(job_path.exists())
+        # 替换进程必须从临时副本启动，否则它会锁住安装目录的 .runtime
+        launched = popen.call_args[0][0][0]
+        self.assertIn('odsc_update_bootstrap_x', launched)
+        self.assertTrue(launched.endswith(EXE_NAME))
+        self.assertEqual(popen.call_args[1]['cwd'], str(self.work))
+
     @unittest.skipUnless(sys.platform == 'win32', 'Windows 进程创建标志')
     def test_start_job_uses_detached_flags(self) -> None:
         job_path = self._write_job([self.stage / EXE_NAME])

@@ -514,18 +514,15 @@ class GithubUpdateService:
         update_dir: Path,
         update_items: list[Path],
     ) -> None:
-        """写出替换任务并用本程序自己的 --apply-update 入口启动替换进程。
+        """写任务文件、把程序复制到临时目录，并从那里启动替换进程。
 
-        不再依赖外部 shell 脚本：脚本方式在部分机器上会被安全软件或父进程的
-        作业对象拦掉，表现为「下载完成但程序没有重启」。替换逻辑在进程内，
-        等待退出、备份、回滚、重启都能写日志、可测试。
+        不依赖外部 shell（脚本在真实环境里没被执行过），也不能用安装目录里的
+        进程替换自己——PyInstaller onedir 的进程锁着 ``.runtime``，搬不动它。
+        临时副本启动后安装目录的文件才是自由的，替换完由它拉起正式程序。
         """
         from script_chainer.services import update_installer
 
-        job_path = update_installer.write_job(
-            work_dir, update_dir, update_items, sys.executable,
-        )
-        update_installer.start_job(job_path, sys.executable)
+        update_installer.start_installer(work_dir, update_dir, update_items, sys.executable)
 
     def _is_relative_to(self, path: Path, parent: Path) -> bool:
         try:
