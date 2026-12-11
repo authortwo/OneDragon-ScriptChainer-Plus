@@ -112,7 +112,9 @@ def _run_webui(browser: bool = False, debug: bool = False) -> int:
     )
     server.start()
 
-    for _ in range(200):
+    # 自动更新后第一次启动时，新文件可能还在被杀毒扫描，端口会开得慢一些，
+    # 这里给到 30 秒，避免刚更新完就因为「服务没起来」直接退出。
+    for _ in range(600):
         if _port_open(port):
             break
         time.sleep(0.05)
@@ -120,7 +122,6 @@ def _run_webui(browser: bool = False, debug: bool = False) -> int:
         print(f'错误：本地服务未能启动（端口 {port}）', file=sys.stderr)
         server.stop()
         return 1
-
     url = f'http://127.0.0.1:{port}/'
 
     threading.Thread(
