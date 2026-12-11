@@ -520,71 +520,192 @@ class GithubUpdateService:
         update_dir: Path,
         update_items: list[Path],
     ) -> Path:
+        """生成替换脚本。
+
+        脚本要处理的关键情况：
+        - 界面进程可能因为托盘或单实例锁迟迟不退，必须等它真正退出再动文件；
+        - 目录替换必须原子完成（用 Directory.Move），不能像 Move-Item 那样
+          先建目标目录再逐个搬文件，失败后会留下空目录和半套文件；
+        - 替换失败要回滚到旧版本，并且无论成败都把程序重新拉起来。
+        """
+        log_file = work_dir / '.log' / 'apply_update.log'
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+
         lines = [
             "$ErrorActionPreference = 'Stop'",
             f'$ProcessIdToWait = {os.getpid()}',
             f'$CurrentExe = {self._ps_quote(sys.executable)}',
             f'$WorkDir = {self._ps_quote(str(work_dir))}',
-            'Start-Sleep -Milliseconds 500',
-            'try { Wait-Process -Id $ProcessIdToWait -Timeout 30 -ErrorAction SilentlyContinue } catch {}',
+            f'$UpdateDir = {self._ps_quote(str(update_dir))}',
+            f'$LogFile = {self._ps_quote(str(log_file))}',
+            '',
+            'function Write-Log([string]$Message) {',
+            '    try {',
+            "        $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message",
+            '        Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8',
+            '    } catch {}',
+            '}',
+            '',
+            'function Test-Locked([string]$Path) {',
+            '    if (-not (Test-Path -LiteralPath $Path)) { return $false }',
+            '    try {',
+            '        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)',
+            '        $stream.Close()',
+            '        return $false',
+            '    } catch { return $true }',
+            '}',
+            '',
+            'function Move-WithRetry([string]$Source, [string]$Target, [bool]$IsDir, [int]$TimeoutSeconds) {',
+            '    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)',
+            '    while ($true) {',
+            '        try {',
+            '            if ($IsDir) { [System.IO.Directory]::Move($Source, $Target) }',
+            '            else { [System.IO.File]::Move($Source, $Target) }',
+            '            return',
+            '        } catch {',
+            '            if ((Get-Date) -ge $deadline) { throw }',
+            '            Start-Sleep -Milliseconds 500',
+            '        }',
+            '    }',
+            '}',
+            '',
+            'function Remove-WithRetry([string]$Path, [bool]$IsDir, [int]$TimeoutSeconds) {',
+            '    if (-not (Test-Path -LiteralPath $Path)) { return }',
+            '    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)',
+            '    while ($true) {',
+            '        try {',
+            '            if ($IsDir) { Remove-Item -LiteralPath $Path -Recurse -Force }',
+            '            else { [System.IO.File]::Delete($Path) }',
+            '            return',
+            '        } catch {',
+            '            if ((Get-Date) -ge $deadline) { throw }',
+            '            Start-Sleep -Milliseconds 500',
+            '        }',
+            '    }',
+            '}',
+            '',
+            '$Items = @(',
         ]
-
-        for item_path in update_items:
+        for index, item_path in enumerate(update_items):
             target_path = work_dir / item_path.name
             backup_path = work_dir / f'{item_path.name}.bak'
-            lines.extend([
-                f'$Source = {self._ps_quote(str(item_path))}',
-                f'$Target = {self._ps_quote(str(target_path))}',
-                f'$Backup = {self._ps_quote(str(backup_path))}',
-                'if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Recurse -Force }',
-                'if (Test-Path -LiteralPath $Target) { Move-Item -LiteralPath $Target -Destination $Backup -Force }',
-            ])
-
-        lines.append('try {')
-        for item_path in update_items:
-            target_path = work_dir / item_path.name
-            lines.extend([
-                f'    $Source = {self._ps_quote(str(item_path))}',
-                f'    $Target = {self._ps_quote(str(target_path))}',
-                '    Move-Item -LiteralPath $Source -Destination $Target -Force',
-            ])
-        for item_path in update_items:
-            backup_path = work_dir / f'{item_path.name}.bak'
-            lines.extend([
-                f'    $Backup = {self._ps_quote(str(backup_path))}',
-                '    if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Recurse -Force }',
-            ])
-        lines.append('} catch {')
-        for item_path in update_items:
-            target_path = work_dir / item_path.name
-            backup_path = work_dir / f'{item_path.name}.bak'
-            lines.extend([
-                f'    $Target = {self._ps_quote(str(target_path))}',
-                f'    $Backup = {self._ps_quote(str(backup_path))}',
-                '    if (Test-Path -LiteralPath $Backup) {',
-                '        if (Test-Path -LiteralPath $Target) { Remove-Item -LiteralPath $Target -Recurse -Force }',
-                '        Move-Item -LiteralPath $Backup -Destination $Target -Force',
-                '    } elseif (Test-Path -LiteralPath $Target) {',
-                '        Remove-Item -LiteralPath $Target -Recurse -Force',
-                '    }',
-            ])
+            is_dir = '$true' if item_path.is_dir() else '$false'
+            tail = ',' if index < len(update_items) - 1 else ''
+            lines.append(
+                '    [pscustomobject]@{ '
+                f'Source = {self._ps_quote(str(item_path))}; '
+                f'Target = {self._ps_quote(str(target_path))}; '
+                f'Backup = {self._ps_quote(str(backup_path))}; '
+                f'IsDir = {is_dir} }}{tail}'
+            )
         lines.extend([
-            '    throw',
+            ')',
+            '',
+            "Write-Log '=== 开始应用更新 ==='",
+            '# 等界面进程真正退出，否则 exe 与 .runtime 一直被占用',
+            '$deadline = (Get-Date).AddSeconds(180)',
+            'while ($true) {',
+            '    $alive = $false',
+            '    try { $null = Get-Process -Id $ProcessIdToWait -ErrorAction Stop; $alive = $true } catch { $alive = $false }',
+            '    if (-not $alive) { break }',
+            '    if ((Get-Date) -ge $deadline) { Write-Log "等待进程退出超时"; break }',
+            '    Start-Sleep -Milliseconds 500',
+            '}',
+            'Write-Log "界面进程已退出"',
+            'Start-Sleep -Milliseconds 800',
+            '',
+            '# 主程序仍被占用（例如后台调度还没退）时先不动任何文件，避免装成半套',
+            '$lockDeadline = (Get-Date).AddSeconds(180)',
+            'while ($true) {',
+            '    $locked = $false',
+            '    foreach ($item in $Items) {',
+            '        if ((-not $item.IsDir) -and (Test-Locked $item.Target)) { $locked = $true }',
+            '    }',
+            '    if (-not $locked) { break }',
+            '    if ((Get-Date) -ge $lockDeadline) { Write-Log "主程序仍被占用，继续尝试替换"; break }',
+            '    Start-Sleep -Milliseconds 500',
+            '}',
+            '',
+            '$missing = @()',
+            'foreach ($item in $Items) {',
+            '    if (-not (Test-Path -LiteralPath $item.Source)) { $missing += $item.Source }',
+            '}',
+            '',
+            '$replaced = $false',
+            '$moved = @()',
+            'if ($missing.Count -gt 0) {',
+            '    Write-Log ("更新包缺少文件：" + ($missing -join ", "))',
+            '} else {',
+            '    try {',
+            '        foreach ($item in $Items) {',
+            '            if (Test-Path -LiteralPath $item.Backup) { Remove-WithRetry $item.Backup $item.IsDir 30 }',
+            '            if (Test-Path -LiteralPath $item.Target) {',
+            '                Move-WithRetry $item.Target $item.Backup $item.IsDir 60',
+            '                $moved += $item',
+            '                Write-Log ("已备份 " + $item.Target)',
+            '            }',
+            '        }',
+            '        foreach ($item in $Items) {',
+            '            Move-WithRetry $item.Source $item.Target $item.IsDir 60',
+            '            Write-Log ("已替换 " + $item.Target)',
+            '        }',
+            '        $replaced = $true',
+            '    } catch {',
+            '        Write-Log ("替换失败：" + $_.Exception.Message)',
+            '    }',
+            '}',
+            '',
+            'if ($replaced) {',
+            '    foreach ($item in $Items) {',
+            '        try { if (Test-Path -LiteralPath $item.Backup) { Remove-WithRetry $item.Backup $item.IsDir 30 } } catch { Write-Log ("清理备份失败：" + $_.Exception.Message) }',
+            '    }',
+            '} else {',
+            '    foreach ($item in $moved) {',
+            '        try {',
+            '            if (Test-Path -LiteralPath $item.Target) { Remove-WithRetry $item.Target $item.IsDir 30 }',
+            '            if (Test-Path -LiteralPath $item.Backup) { Move-WithRetry $item.Backup $item.Target $item.IsDir 60 }',
+            '            Write-Log ("已回滚 " + $item.Target)',
+            '        } catch {',
+            '            Write-Log ("回滚失败：" + $_.Exception.Message)',
+            '        }',
+            '    }',
             '}',
         ])
         # 早期版本单独发布过运行器，合并后升级时一并清理，避免残留旧 exe
         for legacy_name in LEGACY_EXE_NAMES:
             lines.append(
-                f'Remove-Item -LiteralPath {self._ps_quote(str(work_dir / legacy_name))} '
-                '-Force -ErrorAction SilentlyContinue'
+                f"try {{ Remove-Item -LiteralPath {self._ps_quote(str(work_dir / legacy_name))} "
+                '-Force -ErrorAction SilentlyContinue } catch {}'
             )
         lines.extend([
-            'Start-Process -FilePath $CurrentExe -WorkingDirectory $WorkDir',
-            f'Remove-Item -LiteralPath {self._ps_quote(str(update_dir))} -Recurse -Force',
+            '',
+            '# 无论成败都把程序拉起来，避免用户面对一个没有主程序的目录',
+            'if (-not (Test-Path -LiteralPath $CurrentExe)) {',
+            '    foreach ($item in $Items) {',
+            '        if ((-not $item.IsDir) -and (Test-Path -LiteralPath $item.Backup)) {',
+            '            try { Move-WithRetry $item.Backup $item.Target $false 30; Write-Log "已从备份恢复主程序" } catch { Write-Log ("恢复主程序失败：" + $_.Exception.Message) }',
+            '        }',
+            '    }',
+            '}',
+            'try {',
+            '    Start-Process -FilePath $CurrentExe -WorkingDirectory $WorkDir',
+            '    Write-Log "已启动程序"',
+            '} catch {',
+            '    Write-Log ("启动程序失败：" + $_.Exception.Message)',
+            '}',
+            '',
+            'if ($replaced) {',
+            '    try { Remove-WithRetry $UpdateDir $true 30 } catch { Write-Log ("清理更新目录失败：" + $_.Exception.Message) }',
+            '}',
+            "Write-Log '=== 结束 ==='",
         ])
 
         script_path = update_dir / 'apply_update.ps1'
-        script_path.write_text('\n'.join(lines), encoding='utf-8')
+        # 脚本含中文日志，必须带 BOM 写入，否则默认按 ANSI 解析会乱码；
+        # newline='' 防止 Windows 下把 \r\n 再翻译成 \r\n\r\n
+        script_path.write_text(
+            '\ufeff' + '\r\n'.join(lines) + '\r\n', encoding='utf-8', newline='',
+        )
         return script_path
 
     def _start_apply_script(self, script_path: Path, work_dir: Path) -> None:

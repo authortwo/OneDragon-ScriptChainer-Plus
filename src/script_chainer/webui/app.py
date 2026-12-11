@@ -41,6 +41,35 @@ class _ServerThread(threading.Thread):
         self.server.should_exit = True
 
 
+def _daemon_relaunch_flag() -> Path:
+    """自动更新时用来记录「更新前常驻调度是开着的」。"""
+    from one_dragon.utils import os_utils
+
+    return Path(os_utils.get_work_dir()) / '.temp' / 'relaunch_daemon.flag'
+
+
+def restore_daemon_after_update() -> None:
+    """更新重启后把原来在跑的常驻调度重新拉起来。
+
+    更新前必须先停掉常驻调度，否则它占着同一个 exe 与 .runtime，替换只能回滚。
+    """
+    flag = _daemon_relaunch_flag()
+    if not flag.exists():
+        return
+    try:
+        flag.unlink()
+    except OSError:
+        pass
+    try:
+        from script_chainer.services.autostart import launch_daemon_now
+
+        error = launch_daemon_now()
+        if error:
+            print(f'恢复常驻调度失败：{error}', file=sys.stderr)
+    except Exception as e:
+        print(f'恢复常驻调度失败：{e}', file=sys.stderr)
+
+
 def run_webui(browser: bool = False, debug: bool = False) -> int:
     """启动 Web GUI（单实例）。
 
@@ -77,7 +106,10 @@ def _run_webui(browser: bool = False, debug: bool = False) -> int:
     from script_chainer.win_exe.titlebar import apply_titlebar_theme
 
     port = _find_free_port()
-    server = _ServerThread(create_app(on_theme_change=apply_titlebar_theme), port)
+    server = _ServerThread(
+        create_app(on_theme_change=apply_titlebar_theme, on_exit=lambda: exit_for_update()),
+        port,
+    )
     server.start()
 
     for _ in range(200):
@@ -90,6 +122,10 @@ def _run_webui(browser: bool = False, debug: bool = False) -> int:
         return 1
 
     url = f'http://127.0.0.1:{port}/'
+
+    threading.Thread(
+        target=restore_daemon_after_update, name='restore-daemon', daemon=True,
+    ).start()
 
     # 窗口关掉后界面进程继续驻留，托盘图标负责重新打开界面与退出后台服务。
     from script_chainer.services.daemon_control import stop_daemon, stop_runner
@@ -157,6 +193,32 @@ def _run_webui(browser: bool = False, debug: bool = False) -> int:
         _, message = stop_daemon()
         print(message)
         signal_gui_exit()  # 同步关闭由 daemon 托盘拉起的其他界面进程
+        exit_event.set()
+        destroy_window()
+
+    def exit_for_update() -> None:
+        """自动更新时退出界面进程，释放 exe 与 .runtime 的文件锁。
+
+        替换脚本要等本进程退出后才能覆盖文件；常驻调度与脚本链也会占用
+        同一个运行目录，因此一并停掉，避免更新回滚。常驻调度如果本来在跑，
+        记一个标记，重启后自动拉起来。
+        """
+        try:
+            from script_chainer.services.daemon_control import daemon_pid
+
+            if daemon_pid() is not None:
+                flag = _daemon_relaunch_flag()
+                flag.parent.mkdir(parents=True, exist_ok=True)
+                flag.write_text('1', encoding='utf-8')
+        except Exception as e:
+            print(f'记录常驻调度状态失败：{e}', file=sys.stderr)
+        for stop in (stop_runner, stop_daemon):
+            try:
+                _, message = stop()
+                print(message)
+            except Exception as e:
+                print(f'停止后台进程失败：{e}', file=sys.stderr)
+        signal_gui_exit()
         exit_event.set()
         destroy_window()
 

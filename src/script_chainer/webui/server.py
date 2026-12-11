@@ -889,7 +889,31 @@ def _check_update(channel: str) -> dict:
     return result
 
 
-def _apply_update(target_tag: str) -> dict:
+def _schedule_exit_after_update(on_exit=None, delay: float = 1.5) -> None:
+    """在响应返回后退出当前进程，让替换脚本能拿到文件锁。
+
+    替换脚本会等本进程退出后才覆盖 exe 与 .runtime；如果界面进程不退，
+    文件被占用，脚本只能回滚，用户会看到「更新完没反应」。
+    """
+
+    def worker() -> None:
+        import time as _time
+
+        _time.sleep(delay)
+        try:
+            if on_exit is not None:
+                on_exit()
+        except Exception:
+            pass
+        # 兜底：回调没把进程关干净（窗口未关 / 托盘未退）时强制结束，
+        # 否则 exe 与 .runtime 一直被占用，替换脚本只能回滚。
+        _time.sleep(8)
+        os._exit(0)
+
+    threading.Thread(target=worker, name='update-exit', daemon=True).start()
+
+
+def _apply_update(target_tag: str, on_exit=None) -> dict:
     """下载更新包并启动替换脚本，随后退出当前进程。"""
     if not os_utils.run_in_exe():
         raise HTTPException(status_code=400, detail='当前不是发布版，无法自动更新')
@@ -920,14 +944,21 @@ def _apply_update(target_tag: str) -> dict:
     if spec.after_download is not None:
         spec.after_download(True)
 
-    return {'applied': True, 'target': target_tag, 'message': '更新包已就绪，程序即将退出并替换文件'}
+    _schedule_exit_after_update(on_exit)
+
+    return {
+        'applied': True,
+        'target': target_tag,
+        'message': '更新包已就绪，程序将退出并自动重启完成替换，请稍候',
+    }
 
 
-def create_app(on_theme_change=None) -> FastAPI:
+def create_app(on_theme_change=None, on_exit=None) -> FastAPI:
     """构造 FastAPI 应用。
 
     Args:
         on_theme_change: 主题切换回调，接收 'dark' / 'light'，用于同步原生标题栏。
+        on_exit: 退出界面进程的回调，自动更新替换文件前调用。
     """
     app = FastAPI(title='OneDragon ScriptChainer Plus', version=__version__, docs_url=None, redoc_url=None)
 
@@ -1274,7 +1305,7 @@ def create_app(on_theme_change=None) -> FastAPI:
         info = _check_update(channel)
         if not info['can_update']:
             raise HTTPException(status_code=400, detail=info['message'])
-        return _apply_update(info['target'])
+        return _apply_update(info['target'], on_exit)
 
     # ------------------------------------------------------------------
     # 日志规则集
