@@ -2344,7 +2344,8 @@ function RulesPage({ data, notify }) {
       notify(
         `已写入「${a.script}」：${a.error_patterns} 条错误规则、${a.ignore_patterns} 条忽略规则`
         + (a.fail_fast_action === 'stop_task' ? '（命中终止）' : '（命中只登记）')
-        + (a.loop_enabled ? '、段内轮转判定' : ''),
+        + (a.loop_enabled ? '、段内轮转判定' : '')
+        + (a.resume_enabled ? '、失败重跑续跑' : ''),
       );
     } catch (e) {
       notify(e.message, true);
@@ -2646,6 +2647,9 @@ function RulesPage({ data, notify }) {
           ${profile.loop.runtime
             ? '段内轮转判定会一并写入，命中后按宽限期决定是否终止。'
             : '段内轮转判定只用于试跑，不写入运行时终止条件。'}
+          ${profile.resume && profile.resume.adapter
+            ? `同时会启用失败重跑续跑（${profile.resume.period === 'weekly' ? '按周' : '按天'}记账）：重跑时跳过已确认成功的任务，不再从头再来。`
+            : ''}
         </span>
       </div>
     <//>` : null}

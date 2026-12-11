@@ -28,7 +28,7 @@ from script_chainer.config.script_config import (
     ScriptType,
 )
 from script_chainer.context.script_chainer_context import ScriptChainerContext
-from script_chainer.services import run_verdict
+from script_chainer.services import resume, run_verdict
 from script_chainer.services.chain_schedule import list_available_chains
 from script_chainer.services.single_instance import SingleInstanceLock
 from script_chainer.services.keep_awake import KeepAwake
@@ -691,6 +691,7 @@ def _launch_script(
     log_notifier: LogNotifier | None = None,
     state: _RunMonitorState | None = None,
     rules: LogRuleMonitor | None = None,
+    arguments_override: str | None = None,
 ) -> ProcessManager:
     """启动脚本子进程并返回 ProcessManager。
 
@@ -704,6 +705,7 @@ def _launch_script(
         log_notifier: 可选的日志通知器，用于定时推送日志。
         state: 可选的运行监控状态，用于记录最后一次收到日志的时间戳。
         rules: 可选的日志规则监控器，用于任务级错误与打转判定。
+        arguments_override: 覆盖脚本配置里的启动参数（续跑时指向临时配置副本）。
 
     Returns:
         已初始化的 ProcessManager。
@@ -712,8 +714,12 @@ def _launch_script(
 
     # 解析启动参数
     args_list = None
-    if script_config.script_arguments and script_config.script_arguments.strip():
-        args_list = shlex.split(script_config.script_arguments, posix=False)
+    arguments = (
+        arguments_override if arguments_override is not None
+        else script_config.script_arguments
+    )
+    if arguments and arguments.strip():
+        args_list = shlex.split(arguments, posix=False)
 
     pm = ProcessManager()
     try:
@@ -815,6 +821,7 @@ def _monitor_script_done(
     pm: ProcessManager,
     deadline_at: float | None = None,
     rules: LogRuleMonitor | None = None,
+    session: resume.ResumeSession | None = None,
 ) -> run_verdict.ScriptOutcome:
     """监控脚本运行状态，等待完成条件满足。
 
@@ -824,6 +831,7 @@ def _monitor_script_done(
         pm: 当前脚本对应的进程管理器。
         deadline_at: 全局截止时间戳（秒），到达后返回截止结果并停止后续脚本。
         rules: 可选的日志规则监控器，命中并过宽限期后抛出 _RuleViolationError。
+        session: 可选的续跑会话，每轮自检补丁是否真的生效。
 
     Returns:
         运行结果（分类 + 结束原因）。
@@ -841,6 +849,18 @@ def _monitor_script_done(
 
         # 每秒采样一次辅助日志探针（未配置时为空操作）
         refresh_probe_signatures(script_config, state, time.time())
+
+        # 续跑自检：副本没被工具认出来、或启用的任务数对不上，立刻终止，
+        # 否则工具会回落执行真实配置，把已经跑过的任务再做一遍
+        if session is not None:
+            guard = session.check()
+            if guard is not None:
+                print_message(
+                    f'续跑自检失败，终止运行 {script_config.script_display_name}：'
+                    f'{guard.error_summary}',
+                    level='ERROR',
+                )
+                return guard
 
         # 检查游戏进程状态
         game_current_existed = is_process_existed(script_config.game_process_name)
@@ -1147,6 +1167,7 @@ def _run_script_once(
     script_config: ScriptConfig,
     log_notifier: LogNotifier | None = None,
     deadline_at: float | None = None,
+    chain_name: str = '',
 ) -> run_verdict.ScriptOutcome:
     """运行单个脚本的一次完整生命周期。
 
@@ -1166,6 +1187,7 @@ def _run_script_once(
         script_config: 脚本配置。
         log_notifier: 可选的日志通知器，用于定时推送日志。
         deadline_at: 全局截止时间戳（秒），到达后终止当前脚本并抛出 _DeadlineReachedError。
+        chain_name: 所属脚本链名，续跑账本按链隔离。
 
     Returns:
         运行结果（分类 + 结束原因 + 错误摘要）。
@@ -1190,6 +1212,46 @@ def _run_script_once(
             script_config.script_process_name,
         ) or None
 
+    # 0. 续跑准备：生成临时配置副本、跳过已确认成功的任务
+    session = resume.build_session(
+        script_config,
+        chain_name,
+        on_warning=lambda text: print_message(text, level='WARN'),
+    )
+    arguments_override: str | None = None
+    if session is not None:
+        try:
+            prepared = session.prepare()
+        except Exception as e:
+            log.error('续跑准备异常', exc_info=True)
+            for note in session.finish():
+                print_message(note, level='WARN')
+            return run_verdict.ScriptOutcome(
+                run_verdict.CONFIG_ERROR,
+                end_reason=run_verdict.END_REASON_CONFIG_ERROR,
+                error_summary=f'续跑准备异常 {e}',
+            )
+        for note in prepared.notes:
+            print_message(note, level='INFO')
+        if prepared.error:
+            print_message(f'续跑准备失败：{prepared.error}', level='ERROR')
+            for note in session.finish():
+                print_message(note, level='WARN')
+            return run_verdict.ScriptOutcome(
+                run_verdict.CONFIG_ERROR,
+                end_reason=run_verdict.END_REASON_CONFIG_ERROR,
+                error_summary=prepared.error,
+            )
+        if prepared.nothing_to_run:
+            for note in session.finish():
+                print_message(note, level='INFO')
+            return run_verdict.ScriptOutcome(
+                run_verdict.OK,
+                end_reason=run_verdict.END_REASON_CHECK_DONE,
+                warnings=list(prepared.notes),
+            )
+        arguments_override = prepared.arguments
+
     # 1. 启动脚本子进程
     state = _RunMonitorState(rebind_infos=_build_rebind_infos(script_config))
     rules = LogRuleMonitor(
@@ -1197,7 +1259,10 @@ def _run_script_once(
         parse_stall(script_config.stall),
         parse_loop(script_config.loop),
     )
-    pm = _launch_script(script_config, target_process_infos, log_notifier, state, rules)
+    pm = _launch_script(
+        script_config, target_process_infos, log_notifier, state, rules,
+        arguments_override=arguments_override,
+    )
     _active_pm = pm
     try:
         # 2. 等待子进程就绪
@@ -1225,7 +1290,7 @@ def _run_script_once(
         # 3. 监控脚本运行状态
         try:
             outcome = _monitor_script_done(
-                script_config, state, pm, deadline_at=deadline_at, rules=rules,
+                script_config, state, pm, deadline_at=deadline_at, rules=rules, session=session,
             )
         except (_NoLogTimeoutError, _DeadlineReachedError):
             _cleanup_processes(script_config, pm, force_script=True)
@@ -1247,6 +1312,10 @@ def _run_script_once(
         return outcome
     finally:
         _active_pm = None
+        # 进程清理完再收尾：工具实例可能还在落盘，早于它还原配置会被它改回去
+        if session is not None:
+            for note in session.finish():
+                print_message(note, level='INFO')
 
 
 def _run_external_script_with_retries(
@@ -1286,7 +1355,9 @@ def _run_external_script_with_retries(
                     script_config,
                 )
         try:
-            outcome = _run_script_once(script_config, log_notifier, deadline_at=deadline_at)
+            outcome = _run_script_once(
+                script_config, log_notifier, deadline_at=deadline_at, chain_name=chain_name,
+            )
         except _NoLogTimeoutError:
             retry_notes.append(
                 f'第 {retry_count + 1} 次未响应（{script_config.no_log_timeout_seconds} 秒无输出）'

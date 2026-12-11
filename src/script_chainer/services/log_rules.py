@@ -186,6 +186,30 @@ def _validate(data: dict, path: Path) -> dict:
     if probe_cfg and not isinstance(probe_cfg, dict):
         raise RuleFileError('probe 段必须是映射')
 
+    resume = data.get('resume') or {}
+    if resume and not isinstance(resume, dict):
+        raise RuleFileError('resume 段必须是映射')
+    if resume:
+        if not str(resume.get('adapter') or '').strip():
+            raise RuleFileError('resume 段缺少 adapter')
+        if str(resume.get('period') or 'daily').strip() not in ('daily', 'weekly'):
+            raise RuleFileError('resume.period 只能是 daily / weekly')
+        markers = resume.get('markers') or {}
+        if not isinstance(markers, dict):
+            raise RuleFileError('resume.markers 必须是映射')
+        for name, words in markers.items():
+            if not isinstance(words, (str, list, tuple)):
+                raise RuleFileError(f'resume.markers[{name}] 必须是词列表')
+        tasks = resume.get('tasks') or {}
+        if not isinstance(tasks, dict):
+            raise RuleFileError('resume.tasks 必须是映射')
+        for name, value in tasks.items():
+            period = value.get('period') if isinstance(value, dict) else value
+            if str(period or 'daily').strip() not in ('daily', 'weekly'):
+                raise RuleFileError(f'resume.tasks[{name}] 的 period 只能是 daily / weekly')
+        if not isinstance(resume.get('state_keys') or [], (list, tuple)):
+            raise RuleFileError('resume.state_keys 必须是列表')
+
     return {
         'id': str(data.get('id') or path.stem),
         'name': str(data.get('name') or path.stem),
@@ -198,6 +222,7 @@ def _validate(data: dict, path: Path) -> dict:
         'stall': data.get('stall') or {},
         'loop': loop,
         'probe': probe_cfg,
+        'resume': resume,
         'rules': rules,
     }
 
@@ -224,6 +249,7 @@ def _summary(profile: dict) -> dict:
         'stall': _stall_params(profile),
         'loop': _loop_params(profile),
         'probe': profile.get('probe') or {},
+        'resume': profile.get('resume') or {},
         'error': '',
     }
 
@@ -242,7 +268,8 @@ def list_profiles() -> list[dict]:
                 'id': path.stem, 'name': path.stem, 'description': '',
                 'path': str(path), 'version': 0, 'games': [], 'source': {}, 'total': 0,
                 'levels': {level: 0 for level in LEVELS},
-                'fail_fast': {}, 'stall': {}, 'loop': {}, 'probe': {}, 'error': str(exc),
+                'fail_fast': {}, 'stall': {}, 'loop': {}, 'probe': {}, 'resume': {},
+                'error': str(exc),
             })
     return out
 
@@ -443,8 +470,49 @@ def _fail_fast_params(profile: dict) -> dict:
     }
 
 
+def _resume_params(profile: dict) -> dict:
+    """失败重跑续跑声明：缺省值在这里补齐，写进脚本配置后由运行器消费。
+
+    没声明 adapter 或显式关掉时返回空字典，脚本配置里就不写这一段，
+    运行时按「不启用续跑」处理。``tasks`` 声明个别任务自己的账本周期，
+    ``merge_state`` / ``state_keys`` 控制结束时把工具写在副本上的状态回写多少。
+    """
+    cfg = profile.get('resume') or {}
+    adapter = str(cfg.get('adapter') or '').strip()
+    if not adapter or cfg.get('enabled') is False:
+        return {}
+
+    markers: dict[str, list[str]] = {}
+    for name, words in (cfg.get('markers') or {}).items():
+        items = [words] if isinstance(words, str) else list(words or [])
+        cleaned = [str(word).strip() for word in items if str(word).strip()]
+        if cleaned:
+            markers[str(name)] = cleaned
+
+    tasks: dict[str, str] = {}
+    for name, value in (cfg.get('tasks') or {}).items():
+        period = str((value.get('period') if isinstance(value, dict) else value) or 'daily').strip()
+        if period in ('daily', 'weekly'):
+            tasks[str(name)] = period
+
+    state_keys = [str(item).strip() for item in (cfg.get('state_keys') or []) if str(item).strip()]
+
+    return {
+        'enabled': True,
+        'adapter': adapter,
+        'period': str(cfg.get('period') or 'daily').strip(),
+        'config_dir': str(cfg.get('config_dir') or '').strip(),
+        'user_config': str(cfg.get('user_config') or '').strip(),
+        'log_dir': str(cfg.get('log_dir') or '').strip(),
+        'markers': markers,
+        'tasks': tasks,
+        'merge_state': cfg.get('merge_state', True) is not False,
+        'state_keys': state_keys,
+    }
+
+
 def runtime_rules(profile_id: str) -> dict:
-    """生成可直接写进脚本配置的 fail_fast / stall / loop 段。
+    """生成可直接写进脚本配置的 fail_fast / stall / loop / resume 段。
 
     error_patterns 由 fatal+task 规则汇总，ignore_patterns 由 ignore 规则汇总，
     保证「界面展示的规则」与「运行时真正生效的正则」永远同源。
@@ -465,6 +533,7 @@ def runtime_rules(profile_id: str) -> dict:
         },
         'stall': _stall_params(profile, merged=True),
         'loop': loop,
+        'resume': _resume_params(profile),
     }
 
 
@@ -498,53 +567,58 @@ def _log_files(target: Path, spec: dict | None = None) -> list[Path]:
     return files[:max(1, limit)]
 
 
-def _iter_records(paths: list[Path]):
-    """按记录头切分；无记录头的纯文本按行当记录。
+def _records_from_lines(lines, file_name: str):
+    """按记录头切分一段行文本，逐条产出记录。
 
     同时认一条龙、MaaFW、BetterGI 三种头，逐行判断，混放目录也能读。
     每条记录带 ``fmt``（来源排版），试跑据此报出日志格式。
     """
+    cur: dict | None = None
+    for raw in lines:
+        line = raw.rstrip('\r\n')
+        head = _HEAD_ONE_DRAGON.match(line)
+        if head:
+            if cur:
+                yield cur
+            text = head.group(4).strip()
+            cur = {'file': file_name, 'time': head.group(1), 'level': head.group(3),
+                   'lines': [text] if text else [], 'fmt': 'one_dragon'}
+            continue
+        head = _HEAD_MAA.match(line)
+        if head:
+            if cur:
+                yield cur
+            # 保留行尾原文（含「| leave, 128ms」这类前缀），
+            # 试跑看到的内容必须和运行时喂给 LogRuleMonitor 的一致
+            text = head.group(3).strip()
+            cur = {'file': file_name, 'time': head.group(1), 'level': head.group(2),
+                   'lines': [text] if text else [], 'fmt': 'maa'}
+            continue
+        head = _HEAD_BETTERGI.match(line)
+        if head:
+            if cur:
+                yield cur
+            cur = {'file': file_name, 'time': head.group(1), 'level': head.group(2),
+                   'lines': [], 'fmt': 'bettergi'}
+            continue
+        if cur is not None:
+            if line.strip():
+                cur['lines'].append(line)
+        elif line.strip():
+            yield {'file': file_name, 'time': '', 'level': '', 'lines': [line], 'fmt': ''}
+    if cur:
+        yield cur
+
+
+def _iter_records(paths: list[Path]):
+    """按记录头切分；无记录头的纯文本按行当记录。"""
     for path in paths:
-        cur: dict | None = None
         try:
             handle = open(path, encoding='utf-8', errors='replace')
         except OSError:
             continue
         with handle as f:
-            for line in f:
-                line = line.rstrip('\r\n')
-                head = _HEAD_ONE_DRAGON.match(line)
-                if head:
-                    if cur:
-                        yield cur
-                    text = head.group(4).strip()
-                    cur = {'file': path.name, 'time': head.group(1), 'level': head.group(3),
-                           'lines': [text] if text else [], 'fmt': 'one_dragon'}
-                    continue
-                head = _HEAD_MAA.match(line)
-                if head:
-                    if cur:
-                        yield cur
-                    # 保留行尾原文（含「| leave, 128ms」这类前缀），
-                    # 试跑看到的内容必须和运行时喂给 LogRuleMonitor 的一致
-                    text = head.group(3).strip()
-                    cur = {'file': path.name, 'time': head.group(1), 'level': head.group(2),
-                           'lines': [text] if text else [], 'fmt': 'maa'}
-                    continue
-                head = _HEAD_BETTERGI.match(line)
-                if head:
-                    if cur:
-                        yield cur
-                    cur = {'file': path.name, 'time': head.group(1), 'level': head.group(2),
-                           'lines': [], 'fmt': 'bettergi'}
-                    continue
-                if cur is not None:
-                    if line.strip():
-                        cur['lines'].append(line)
-                elif line.strip():
-                    yield {'file': path.name, 'time': '', 'level': '', 'lines': [line], 'fmt': ''}
-        if cur:
-            yield cur
+            yield from _records_from_lines(f, path.name)
 
 
 def _group_by_file(records: list[dict]):
@@ -593,6 +667,23 @@ def load_records(log_path: str, spec: dict | None = None) -> tuple[list[dict], l
             truncated = True
             break
     return records, files, truncated
+
+
+def load_records_tail(log_path: str, start_offset: int = 0) -> tuple[list[dict], int]:
+    """读取日志文件从 ``start_offset`` 起的新增记录，返回 (记录, 当前文件长度)。
+
+    续跑的自检与记账只看「本次启动之后」写下的日志：整份重读既慢，也会把上
+    一次运行的旧任务段算进本次结果。文件被轮转或截断（长度小于偏移）时从头读。
+    """
+    path = Path(str(log_path).strip())
+    if not path.is_file():
+        return [], 0
+    size = path.stat().st_size
+    offset = start_offset if 0 <= start_offset <= size else 0
+    with open(path, 'rb') as handle:
+        handle.seek(offset)
+        text = handle.read().decode('utf-8', errors='replace')
+    return list(_records_from_lines(text.splitlines(), path.name)), size
 
 
 def probe(profile_id: str, log_path: str) -> dict:

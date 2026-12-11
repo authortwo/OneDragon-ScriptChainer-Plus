@@ -227,6 +227,12 @@ class ScriptConfig:
     fail_fast: dict = field(default_factory=dict)
     stall: dict = field(default_factory=dict)
     loop: dict = field(default_factory=dict)
+    resume: dict = field(default_factory=dict)
+    """失败重跑续跑声明（由规则集的 ``resume`` 段写入）。
+
+    留空表示不启用：失败后仍按原逻辑整条重跑。
+    启用后每次启动前生成临时配置副本，跳过账本里已确认成功的任务。
+    """
 
     # 不参与序列化的元数据
     idx: int = field(default=0, repr=False, compare=False)
@@ -312,6 +318,8 @@ class ScriptConfig:
             self.stall = {}
         if not isinstance(self.loop, dict):
             self.loop = {}
+        if not isinstance(self.resume, dict):
+            self.resume = {}
 
     def to_dict(self) -> dict:
         """序列化为字典（排除 idx 与空规则，避免污染配置文件）。"""
@@ -332,6 +340,8 @@ class ScriptConfig:
             d.pop('stall', None)
         if not d.get('loop'):
             d.pop('loop', None)
+        if not d.get('resume'):
+            d.pop('resume', None)
         return d
 
     @classmethod

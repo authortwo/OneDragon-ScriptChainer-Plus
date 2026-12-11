@@ -1361,6 +1361,9 @@ def create_app(on_theme_change=None, on_exit=None) -> FastAPI:
         target.fail_fast = rules['fail_fast']
         target.stall = rules['stall']
         target.loop = rules['loop']
+        # 规则集没声明续跑时保留脚本上已有的设置，避免「应用规则」把续跑关掉
+        if rules.get('resume'):
+            target.resume = rules['resume']
         config.script_list = scripts
         config.init_idx()
         config.save()
@@ -1374,6 +1377,8 @@ def create_app(on_theme_change=None, on_exit=None) -> FastAPI:
                 'fail_fast_action': rules['fail_fast'].get('action', 'report'),
                 'loop_enabled': bool(rules['loop'].get('enabled')),
                 'loop_runtime': bool(rules['loop'].get('runtime')),
+                'resume_enabled': bool(target.resume.get('enabled')),
+                'resume_adapter': str(target.resume.get('adapter') or ''),
             },
             'chain': _chain_payload(body.chain),
         }
