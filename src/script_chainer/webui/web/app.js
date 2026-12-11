@@ -1,5 +1,5 @@
 /* 千机链 Web GUI —— React + htm，无构建步骤 */
-const { useState, useEffect, useMemo, useCallback, useRef } = React;
+const { useState, useEffect, useMemo, useCallback, useRef, useSyncExternalStore } = React;
 const html = htm.bind(React.createElement);
 
 const THEME_KEY = 'qjl-theme';
@@ -14,7 +14,7 @@ const PAGES = [
   { key: 'policy', label: '运行策略', icon: 'sliders-horizontal', group: '配置', desc: '时间窗、截止、重试、锁屏与账户校验' },
   { key: 'notify', label: '消息推送', icon: 'bell', group: '配置', desc: '推送渠道、测试推送与通知时机' },
   { key: 'rules', label: '日志规则', icon: 'scroll-text', group: '配置', desc: '任务级错误与卡死打转规则集，可加载、试跑、下发到脚本' },
-  { key: 'ai', label: 'AI 模型', icon: 'sparkles', group: '配置', desc: '接入自定义 API 或本地模型，分析日志生成规则草案，确认后才写回' },
+  { key: 'ai', label: 'AI日志分析', icon: 'sparkles', group: '配置', desc: '接入自定义 API 或本地模型，分析日志生成规则草案，确认后才写回' },
   { key: 'settings', label: '设置', icon: 'settings', group: '配置', desc: '下载源、版本更新与运行环境' },
   { key: 'report', label: '运行报告', icon: 'file-text', group: '诊断', desc: '最近一次运行的汇总、明细与日志' },
 ];
@@ -2662,45 +2662,84 @@ const AI_ORIGIN_META = {
   dropped: { label: '建议删除', cls: 'tag-rule-stop' },
 };
 
+/* AI 向导跨页面保留：切换页面会卸载 AIPage，因此把向导状态放在模块缓存里。
+   缓存只在当前桌面会话内有效；重启软件后自然回到初始状态。
+   用 useSyncExternalStore 订阅缓存，切页期间完成的异步分析也会更新回到页面。 */
+const AI_PAGE_CACHE = {};
+const AI_PAGE_LISTENERS = new Map();
+const AI_PAGE_LOADED = { settings: false, rules: false };
+function setAIState(key, next) {
+  const current = AI_PAGE_CACHE[key];
+  const resolved = typeof next === 'function' ? next(current) : next;
+  if (Object.is(current, resolved)) return;
+  AI_PAGE_CACHE[key] = resolved;
+  const listeners = AI_PAGE_LISTENERS.get(key);
+  if (listeners) listeners.forEach((listener) => listener());
+}
+function useAIState(key, initial) {
+  if (!Object.prototype.hasOwnProperty.call(AI_PAGE_CACHE, key)) {
+    AI_PAGE_CACHE[key] = typeof initial === 'function' ? initial() : initial;
+  }
+  const subscribe = useCallback((listener) => {
+    let set = AI_PAGE_LISTENERS.get(key);
+    if (!set) { set = new Set(); AI_PAGE_LISTENERS.set(key, set); }
+    set.add(listener);
+    return () => { set.delete(listener); if (!set.size) AI_PAGE_LISTENERS.delete(key); };
+  }, [key]);
+  const getSnapshot = useCallback(() => AI_PAGE_CACHE[key], [key]);
+  const value = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const set = useCallback((next) => setAIState(key, next), [key]);
+  return [value, set];
+}
+
 function AIPage({ notify }) {
-  const [settings, setSettings] = useState(null);
-  const [keyInput, setKeyInput] = useState('');
-  const [profiles, setProfiles] = useState([]);
-  const [profileId, setProfileId] = useState('');
-  const [logPath, setLogPath] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState(null);
-  const [analyzing, setAnalyzing] = useState(false);
-  const [result, setResult] = useState(null);
-  const [analyzeError, setAnalyzeError] = useState('');
-  const [selected, setSelected] = useState({});
-  const [applying, setApplying] = useState(false);
-  const [step, setStep] = useState(1);
-  const [showRaw, setShowRaw] = useState(false);
-  const [dryRunResult, setDryRunResult] = useState(null);
-  const [dryRunning, setDryRunning] = useState(false);
-  const [dryRunError, setDryRunError] = useState('');
+  const [settings, setSettings] = useAIState('settings', null);
+  const [keyInput, setKeyInput] = useAIState('keyInput', '');
+  const [profiles, setProfiles] = useAIState('profiles', []);
+  const [profileId, setProfileId] = useAIState('profileId', '');
+  const [logPath, setLogPath] = useAIState('logPath', '');
+  const [saving, setSaving] = useAIState('saving', false);
+  const [testing, setTesting] = useAIState('testing', false);
+  const [testResult, setTestResult] = useAIState('testResult', null);
+  const [analyzing, setAnalyzing] = useAIState('analyzing', false);
+  const [result, setResult] = useAIState('result', null);
+  const [analyzeError, setAnalyzeError] = useAIState('analyzeError', '');
+  const [selected, setSelected] = useAIState('selected', {});
+  const [applying, setApplying] = useAIState('applying', false);
+  const [step, setStep] = useAIState('step', 1);
+  const [showRaw, setShowRaw] = useAIState('showRaw', false);
+  const [dryRunResult, setDryRunResult] = useAIState('dryRunResult', null);
+  const [dryRunning, setDryRunning] = useAIState('dryRunning', false);
+  const [dryRunError, setDryRunError] = useAIState('dryRunError', '');
 
   useEffect(() => {
     (async () => {
-      try {
-        const payload = await api('/api/ai/settings');
-        setSettings(payload);
-      } catch (e) {
-        notify(e.message, true);
-      }
-      try {
-        const payload = await api('/api/rules');
-        const list = payload.profiles || [];
-        setProfiles(list);
-        const first = list[0];
-        if (first) {
-          setProfileId(first.id);
-          const dir = (first.source || {}).log_dir;
-          if (dir) setLogPath(dir);
+      if (!AI_PAGE_LOADED.settings) {
+        try {
+          const payload = await api('/api/ai/settings');
+          setSettings(payload);
+          AI_PAGE_LOADED.settings = true;
+        } catch (e) {
+          notify(e.message, true);
         }
-      } catch (e) { /* 规则集读不到不影响模型设置 */ }
+      }
+      if (!AI_PAGE_LOADED.rules) {
+        try {
+          const payload = await api('/api/rules');
+          const list = payload.profiles || [];
+          setProfiles(list);
+          AI_PAGE_LOADED.rules = true;
+          const hit = list.find((item) => item.id === profileId);
+          if (!profileId || !hit) {
+            const first = list[0];
+            if (first) {
+              setProfileId(first.id);
+              const dir = (first.source || {}).log_dir;
+              if (dir) setLogPath(dir);
+            }
+          }
+        } catch (e) { /* 规则集读不到不影响模型设置 */ }
+      }
     })();
   }, []);
 
