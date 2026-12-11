@@ -1,5 +1,5 @@
 repositories:
-  primary: cnb
+  primary: github
   primary_branch: main
   branches:
     main:
@@ -8,12 +8,8 @@ repositories:
   options:
     github:
       label: GitHub
-      url: "https://github.com/OneDragon-Anything/OneDragon-ScriptChainer.git"
+      url: "https://github.com/authortwo/OneDragon-ScriptChainer-Plus.git"
       use_proxy: true
-    cnb:
-      label: CNB
-      url: "https://cnb.cool/OneDragon-Anything/OneDragon-ScriptChainer.git"
-      use_proxy: false
 resource_download:
   default: github
   options:
@@ -38,9 +34,9 @@ resource_download:
       github: "https://github.com/authortwo/OneDragon-ScriptChainer-Plus/releases"
       cnb: "https://github.com/authortwo/OneDragon-ScriptChainer-Plus/releases"
 regions:
-  china_cnb:
-    label: 中国 - CNB
-    repository: cnb
+  china:
+    label: 中国 - CNB 下载
+    repository: github
     values:
       resource_source: cnb
   oversea:
