@@ -209,6 +209,12 @@ def _validate(data: dict, path: Path) -> dict:
                 raise RuleFileError(f'resume.tasks[{name}] 的 period 只能是 daily / weekly')
         if not isinstance(resume.get('state_keys') or [], (list, tuple)):
             raise RuleFileError('resume.state_keys 必须是列表')
+        # MAA 适配器专用声明：只在写了的时候才校验，避免影响 BetterGI 的规则集
+        if not isinstance(resume.get('framework_tasks') or [], (list, tuple)):
+            raise RuleFileError('resume.framework_tasks 必须是列表')
+        for key in ('end_grace_seconds',):
+            if key in resume and not isinstance(resume.get(key), (int, float, str)):
+                raise RuleFileError(f'resume.{key} 必须是数字')
 
     return {
         'id': str(data.get('id') or path.stem),
@@ -511,7 +517,37 @@ def _resume_params(profile: dict) -> dict:
         'never_skip': never_skip,
         'merge_state': cfg.get('merge_state', True) is not False,
         'state_keys': state_keys,
+        **_maa_params(cfg),
     }
+
+
+# MAA 适配器（maa_direct_run）专用声明：只有规则集里写了才透传，
+# 不给 BetterGI 的脚本配置塞一堆用不上的键。
+_MAA_KEYS = (
+    'configs_dir',
+    'multi_config',
+    'gui_log',
+    'maafw_log',
+    'framework_tasks',
+    'end_on_finish',
+    'fail_on_task_error',
+    'end_grace_seconds',
+)
+
+
+def _maa_params(cfg: dict) -> dict:
+    """透传 MAA 适配器的声明；没写的键一律不出现，由适配器用缺省值。"""
+    params: dict = {}
+    for key in _MAA_KEYS:
+        if key not in cfg or cfg.get(key) is None:
+            continue
+        value = cfg.get(key)
+        if isinstance(value, str):
+            value = value.strip()
+        elif isinstance(value, (list, tuple)):
+            value = [str(item).strip() for item in value if str(item).strip()]
+        params[key] = value
+    return params
 
 
 def runtime_rules(profile_id: str) -> dict:

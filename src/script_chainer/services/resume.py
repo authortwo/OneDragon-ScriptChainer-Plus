@@ -103,3 +103,4 @@ def build_session(
 
 # 适配器在文件末尾导入并注册：放在这里才能避免与适配器模块互相 import 时拿到半成品
 from script_chainer.services import resume_bettergi  # noqa: E402,F401
+from script_chainer.services import resume_maa  # noqa: E402,F401
