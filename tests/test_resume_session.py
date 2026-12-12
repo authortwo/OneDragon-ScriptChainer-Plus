@@ -200,6 +200,42 @@ class PrepareTest(ResumeSessionTestBase):
 
         self.assertEqual(prepared.skipped, ['领取邮件'])
 
+    def test_never_skip_task_still_runs(self) -> None:
+        self.ledger.confirm(CHAIN, 'linr', self.period, 'a', '领取邮件')
+        self.ledger.confirm(CHAIN, 'linr', self.period, 'b', '合成树脂')
+
+        prepared = self._session(spec=dict(RESUME_SPEC, never_skip=['领取*'])).prepare()
+
+        self.assertEqual(prepared.skipped, ['合成树脂'])
+        self.assertEqual(self._copy()['TaskEnabledList'], {'a': True, 'b': False, 'c': True})
+        self.assertTrue(any('不可跳过' in note and '领取邮件' in note for note in prepared.notes))
+
+    def test_never_skip_prevents_nothing_to_run(self) -> None:
+        for task_id, name in (('a', '领取邮件'), ('b', '合成树脂'), ('c', '自动地脉花')):
+            self.ledger.confirm(CHAIN, 'linr', self.period, task_id, name)
+
+        prepared = self._session(spec=dict(RESUME_SPEC, never_skip=['合成树脂'])).prepare()
+
+        self.assertFalse(prepared.nothing_to_run)
+        self.assertEqual(prepared.skipped, ['领取邮件', '自动地脉花'])
+        self.assertEqual(self._copy()['TaskEnabledList'], {'a': False, 'b': True, 'c': False})
+
+    def test_never_skip_matches_exact_name(self) -> None:
+        self.ledger.confirm(CHAIN, 'linr', self.period, 'a', '领取邮件')
+
+        prepared = self._session(spec=dict(RESUME_SPEC, never_skip=['领取邮件'])).prepare()
+
+        self.assertEqual(prepared.skipped, [])
+        self.assertEqual(self._copy()['TaskEnabledList'], {'a': True, 'b': True, 'c': True})
+
+    def test_never_skip_does_not_affect_other_tasks(self) -> None:
+        self.ledger.confirm(CHAIN, 'linr', self.period, 'b', '合成树脂')
+
+        prepared = self._session(spec=dict(RESUME_SPEC, never_skip=['切换*'])).prepare()
+
+        self.assertEqual(prepared.skipped, ['合成树脂'])
+        self.assertEqual(self._copy()['TaskEnabledList'], {'a': True, 'b': False, 'c': True})
+
 
 class CheckTest(ResumeSessionTestBase):
 

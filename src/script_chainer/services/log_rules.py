@@ -475,6 +475,7 @@ def _resume_params(profile: dict) -> dict:
 
     没声明 adapter 或显式关掉时返回空字典，脚本配置里就不写这一段，
     运行时按「不启用续跑」处理。``tasks`` 声明个别任务自己的账本周期，
+    ``never_skip`` 声明永远不跳过的任务名（支持 ``*`` 通配），
     ``merge_state`` / ``state_keys`` 控制结束时把工具写在副本上的状态回写多少。
     """
     cfg = profile.get('resume') or {}
@@ -496,6 +497,7 @@ def _resume_params(profile: dict) -> dict:
             tasks[str(name)] = period
 
     state_keys = [str(item).strip() for item in (cfg.get('state_keys') or []) if str(item).strip()]
+    never_skip = [str(item).strip() for item in (cfg.get('never_skip') or []) if str(item).strip()]
 
     return {
         'enabled': True,
@@ -506,6 +508,7 @@ def _resume_params(profile: dict) -> dict:
         'log_dir': str(cfg.get('log_dir') or '').strip(),
         'markers': markers,
         'tasks': tasks,
+        'never_skip': never_skip,
         'merge_state': cfg.get('merge_state', True) is not False,
         'state_keys': state_keys,
     }

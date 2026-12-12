@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 import os
@@ -131,6 +132,9 @@ class BetterGiResumeSession(resume.ResumeSession):
         self.merge_state = spec.get('merge_state', True) is not False
         state_keys = [str(item).strip() for item in (spec.get('state_keys') or []) if str(item).strip()]
         self.state_keys = tuple(state_keys) or None
+        self.never_skip: tuple[str, ...] = tuple(
+            str(item).strip() for item in (spec.get('never_skip') or []) if str(item).strip()
+        )
         self.markers: dict[str, tuple[str, ...]] = {
             str(name): tuple(str(word) for word in words)
             for name, words in (spec.get('markers') or {}).items()
@@ -192,6 +196,11 @@ class BetterGiResumeSession(resume.ResumeSession):
                 self.scope, self.original_name, self._period_key(table.name_of(task_id))
             )
         ]
+        # 不可跳过的任务即使确认成功也照常执行：切换账号这类任务改的是「当前是哪个账号」，
+        # 别的运行随时可能把它改掉，跳过就会把后面的任务跑到别人的账号上。
+        forced = {task_id for task_id in confirmed if self._is_never_skip(table.name_of(task_id))}
+        forced_names = [table.name_of(task_id) or task_id for task_id in confirmed if task_id in forced]
+        confirmed = [task_id for task_id in confirmed if task_id not in forced]
         skipped = [table.name_of(task_id) or task_id for task_id in confirmed]
 
         if len(confirmed) == len(enabled):
@@ -239,7 +248,14 @@ class BetterGiResumeSession(resume.ResumeSession):
             f'续跑：{owner}一条龙「{self.original_name}」已确认成功 '
             f'{len(confirmed)} 个任务，本次跳过：{"、".join(skipped) or "无"}'
         ]
+        if forced_names:
+            notes.append(f'不可跳过的任务照常执行：{"、".join(forced_names)}')
         return resume.ResumePreparation(arguments=arguments, skipped=skipped, notes=notes)
+
+    def _is_never_skip(self, task_name: str) -> bool:
+        """任务名是否命中 ``resume.never_skip``（支持 ``*`` 通配，如 ``切换*``）。"""
+        name = str(task_name or '')
+        return any(fnmatch.fnmatch(name, pattern) for pattern in self.never_skip)
 
     def _period_key(self, task_name: str) -> str:
         """任务自己的账本周期键：规则集可用 ``resume.tasks`` 让某个任务按周记账。"""

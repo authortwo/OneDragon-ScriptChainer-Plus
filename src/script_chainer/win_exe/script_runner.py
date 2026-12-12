@@ -1752,6 +1752,95 @@ def _will_retry(
     return False
 
 
+def _retry_script_inline(
+    script_config: ScriptConfig,
+    reporter: RunReporter,
+    ctx: ScriptChainerContext | None,
+    chain_name: str,
+    privacy_screen: PrivacyScreen,
+    deadline_at: float | None,
+    run_config: RunConfig | None,
+    first_outcome: run_verdict.ScriptOutcome,
+) -> bool:
+    """脚本失败后立刻在原地重跑，不等整条链跑完。
+
+    重跑紧跟在失败之后，中间不会有别的脚本插进来改账号、改状态，
+    续跑跳过「切换账号」这类任务才是安全的（链末才重跑时，中间可能已经切过号）。
+
+    Returns:
+        是否因到达全局截止时间而中止（True 时后续脚本不再执行）。
+    """
+    if run_config is None or not run_config.retry_only_failed:
+        return False  # 整链重跑模式仍然留给链末处理
+    if run_config.retry_max_rounds <= 0 or not _will_retry(run_config, first_outcome):
+        return False
+
+    history = [
+        _failure_fingerprint(first_outcome.verdict, first_outcome.end_reason, first_outcome.error_summary)
+    ]
+    max_rounds = run_config.retry_max_rounds
+    delay = run_config.retry_delay_seconds
+
+    for round_no in range(1, max_rounds + 1):
+        if deadline_at is not None and time.time() >= deadline_at:
+            return True
+        if run_config.retry_skip_same_error and len(history) >= 2 and history[-1] == history[-2]:
+            print_message(
+                f'同一错误已连续出现，跳过重跑：{script_config.script_display_name}'
+                f'（如需强行重跑，把 config/run.yml 的 retry.skip_same_error 设为 false）',
+                level='WARN',
+            )
+            return False
+
+        print_message(
+            f'第 {round_no}/{max_rounds} 轮重跑失败脚本：{script_config.script_display_name}',
+            level='INFO',
+        )
+        if delay > 0:
+            print_message(f'{delay} 秒后开始重跑')
+            if _exit_controller.wait(delay):
+                return False
+
+        reporter.script_started(
+            script_config.idx,
+            script_config.script_display_name,
+            script_config.script_path,
+        )
+        try:
+            outcome = _run_script_in_group(
+                script_config, None, ctx, chain_name,
+                privacy_screen=privacy_screen,
+                deadline_at=deadline_at,
+            )
+        except _DeadlineReachedError:
+            reporter.script_retried(
+                script_config.idx,
+                run_verdict.ScriptOutcome(
+                    run_verdict.FAIL,
+                    end_reason=run_verdict.END_REASON_DEADLINE,
+                    error_summary='到达全局截止时间，重跑被终止',
+                    retry_round=round_no,
+                ),
+            )
+            return True
+
+        outcome.retry_round = round_no
+        reporter.script_retried(script_config.idx, outcome)
+        if run_verdict.is_ok(outcome.verdict):
+            return False
+
+        history.append(_failure_fingerprint(outcome.verdict, outcome.end_reason, outcome.error_summary))
+        retryable = _will_retry(run_config, outcome)
+        _push_script_failed(
+            ctx, chain_name, script_config, outcome,
+            will_retry=retryable and round_no < max_rounds,
+        )
+        if not retryable:
+            return False
+
+    return False
+
+
 def _retry_failed_scripts(
     reporter: RunReporter,
     script_by_idx: dict[int, ScriptConfig],
@@ -2099,6 +2188,15 @@ def _run_chain_locked(
                             elif not run_verdict.is_ok(outcome.verdict) and exit_code == EXIT_OK:
                                 exit_code = EXIT_SCRIPT_FAILED
 
+                            # 失败脚本立刻在原地重跑：此时账号、队伍等现场还没被别的脚本改动，
+                            # 续跑跳过已确认任务（含切换账号）才是安全的
+                            if not run_verdict.is_ok(outcome.verdict) and _retry_script_inline(
+                                script_config, reporter, ctx, chain_name, privacy_screen,
+                                deadline_at, run_config, outcome,
+                            ):
+                                deadline_hit = True
+                                break
+
                         if group.host.notify_done:
                             _push_chain_notification(
                                 ctx,
@@ -2140,15 +2238,18 @@ def _run_chain_locked(
                 print_message('已完成调试脚本' if debug_index is not None else '已完成全部脚本')
 
             script_by_idx = {script.idx: script for script in all_scripts}
-            still_failed, retry_deadline = _retry_failed_scripts(
-                reporter, script_by_idx, ctx, chain_name, privacy_screen,
-                deadline_at, run_config, deadline_hit,
-            )
+            retry_deadline = False
+            if run_config is not None and not run_config.retry_only_failed:
+                # 脚本级重跑已经紧跟在每个失败脚本之后完成，链末只保留「整链重跑」这一种模式
+                _, retry_deadline = _retry_failed_scripts(
+                    reporter, script_by_idx, ctx, chain_name, privacy_screen,
+                    deadline_at, run_config, deadline_hit,
+                )
             if retry_deadline:
                 deadline_hit = True
                 exit_code = EXIT_DEADLINE
                 print_message('重跑过程中到达全局截止时间，已停止', level='ERROR')
-            elif still_failed:
+            elif _has_failed_records(reporter):
                 if exit_code == EXIT_OK:
                     exit_code = EXIT_SCRIPT_FAILED
             elif exit_code == EXIT_SCRIPT_FAILED:
