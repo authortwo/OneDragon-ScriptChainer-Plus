@@ -39,6 +39,7 @@ from script_chainer.services import log_rules, resume, run_verdict
 from script_chainer.services.resume_ledger import ResumeLedger, period_key
 from script_chainer.services.resume_parser import parse_runs
 from script_chainer.services.resume_probe import (
+    DEFAULT_MARKERS,
     STATUS_SUCCESS,
     TaskTable,
     compile_patterns,
@@ -135,10 +136,15 @@ class BetterGiResumeSession(resume.ResumeSession):
         self.never_skip: tuple[str, ...] = tuple(
             str(item).strip() for item in (spec.get('never_skip') or []) if str(item).strip()
         )
-        self.markers: dict[str, tuple[str, ...]] = {
-            str(name): tuple(str(word) for word in words)
+        # 任务名 → 段内执行证据。留空时回落到内置默认（与 config/rules/bettergi.yml 同源）；
+        # 不能留成空表 —— 空表等于取消证据校验，空跑段会被判成确认成功。
+        declared = {
+            str(name): tuple(str(word).strip() for word in (words or []) if str(word).strip())
             for name, words in (spec.get('markers') or {}).items()
         }
+        self.markers: dict[str, tuple[str, ...]] = {
+            name: words for name, words in declared.items() if words
+        } or {str(name): tuple(words) for name, words in DEFAULT_MARKERS.items()}
 
         fail_fast = script_config.fail_fast if isinstance(script_config.fail_fast, dict) else {}
         self.errors = compile_patterns(fail_fast.get('error_patterns') or [])
@@ -535,4 +541,28 @@ class BetterGiResumeSession(resume.ResumeSession):
         return False
 
 
-resume.register(ADAPTER, BetterGiResumeSession)
+resume.register(ADAPTER, BetterGiResumeSession, meta={
+    'name': 'BetterGI · 一条龙（临时副本配置）',
+    'short': 'BetterGI 副本',
+    'desc': '把当前一条龙配置复制成临时副本并从 user.json 里指向它启动，'
+            '按运行日志逐任务记账，收尾还原原配置；重跑时跳过本周期已确认成功的任务。',
+    'fields': [
+        {'key': 'config_dir', 'label': '一条龙配置目录', 'default': 'User/OneDragon',
+         'hint': '相对工具目录。副本配置文件写在这里，收尾时删除'},
+        {'key': 'user_config', 'label': 'BetterGI 配置文件', 'default': 'User/config.json',
+         'hint': '相对工具目录。启动前把 selected 改成副本名，收尾按备份还原'},
+        {'key': 'log_dir', 'label': '运行日志目录', 'default': 'log',
+         'hint': '相对工具目录。从这里判断每个任务是否真的跑成功'},
+        {'key': 'merge_state', 'label': '状态回写', 'type': 'bool', 'default': True,
+         'hint': '运行期写在副本上的计数（AutoBossCompletedRunCount 这类）结束时合并回原配置。'
+                 '自检没过或原配置被外部改过时会改成归档副本，不会覆盖你的改动'},
+        {'key': 'state_keys', 'label': '只回写这些字段', 'type': 'list', 'default': [],
+         'hint': '每行一个字段名。留空表示回写「原配置已有、且不属于续跑自己管理的字段」',
+         'example': 'AutoBossCompletedRunCount\nLeyLineRunCount'},
+        {'key': 'markers', 'label': '任务执行证据', 'type': 'pairs',
+         'default': {name: list(words) for name, words in DEFAULT_MARKERS.items()},
+         'hint': '每行「任务名 = 证据词1, 证据词2」。段内出现证据才判这个任务成功，'
+                 '没证据一律按未知、重跑时不跳过。留空即用上面这份内置默认',
+         'example': '领取邮件 = 邮件：\n合成树脂 = 合成"浓缩树脂", 无需合成浓缩树脂'},
+    ],
+})

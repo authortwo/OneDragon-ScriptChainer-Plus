@@ -770,4 +770,31 @@ class MaaResumeSession(resume.ResumeSession):
         return [f'工具把续跑副本登记进了 {path.name}，已移除并把当前配置改回 {self.original_id}']
 
 
-resume.register(ADAPTER, MaaResumeSession)
+resume.register(ADAPTER, MaaResumeSession, meta={
+    'name': 'MAA · mab.exe 直跑（副本配置 + --config-id）',
+    'short': 'MAA 副本',
+    'desc': '复制一份 MAA 配置作为临时副本，把启动参数里的 --config-id 换成副本 id 再启动，'
+            '按 gui.log 与 maafw.log 逐任务记账，收尾删副本；重跑时跳过本周期已确认成功的任务。'
+            '前提：脚本的启动参数必须带 --config-id <原配置 id>，否则适配器判配置错误。',
+    'fields': [
+        {'key': 'configs_dir', 'label': 'MAA 配置目录', 'default': 'config/configs',
+         'hint': '相对工具目录。副本配置写在这里，收尾时删除'},
+        {'key': 'multi_config', 'label': '多配置列表文件', 'default': 'config/multi_config.json',
+         'hint': '相对工具目录。副本不该登记进去，收尾时若发现会清理并把当前配置改回原 id'},
+        {'key': 'gui_log', 'label': '界面日志', 'default': 'debug/gui.log',
+         'hint': '相对工具目录。任务开始/失败行来自这里，也是续跑的自检依据'},
+        {'key': 'maafw_log', 'label': '框架日志', 'default': 'debug/maafw.log',
+         'hint': '相对工具目录。与界面日志按时间戳配对，判断任务是否真的跑完'},
+        {'key': 'framework_tasks', 'label': '框架任务名单', 'type': 'list',
+         'default': list(DEFAULT_FRAMEWORK_TASKS),
+         'hint': '每行一个 entry 名。这些任务不打「任务开始」行，永远不会被确认成功，'
+                 '禁用它们整轮都跑不起来。留空即用上面这份内置默认',
+         'example': 'PreTask\nController'},
+        {'key': 'end_on_finish', 'label': '看到整轮结束就收尾', 'type': 'bool', 'default': True,
+         'hint': 'MAA 跑完不会自己退出（GUI 常驻）。关掉的话本次运行只能等超时或人工结束'},
+        {'key': 'fail_on_task_error', 'label': '有任务失败就判本次失败', 'type': 'bool', 'default': True,
+         'hint': '关掉后即使有任务失败也把本次判成成功，账本会记住这些没做完的任务'},
+        {'key': 'end_grace_seconds', 'label': '整轮结束兜底等待', 'type': 'int', 'default': 30,
+         'hint': '秒。所有任务都完成后一直等不到「完成后操作」时，等多久就收尾。留空用默认'},
+    ],
+})

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from script_chainer.config.script_config import ScriptConfig
-from script_chainer.services import log_rules, resume, resume_bettergi, run_verdict
+from script_chainer.services import log_rules, resume, resume_bettergi, resume_maa, resume_probe, run_verdict
 from script_chainer.services.resume_ledger import ResumeLedger, period_key
 
 MARKERS = {
@@ -654,6 +654,145 @@ class BuildSessionTest(ResumeSessionTestBase):
         self.assertIsNone(session)
         self.assertEqual(len(warnings), 1)
         self.assertIn('not_exists', warnings[0])
+
+
+class MarkerFallbackTest(ResumeSessionTestBase):
+    """界面上留空「任务执行证据」= 用内置默认，不是取消证据校验。
+
+    空表会让 judge_run 走「名字没出现也算成功」那一支，空跑段会被记成确认成功，
+    续跑就漏跑了 —— 这条底线由这里守。
+    """
+
+    def _spec_without_markers(self) -> dict:
+        spec = dict(RESUME_SPEC)
+        spec.pop('markers', None)
+        return spec
+
+    def test_missing_markers_fall_back_to_builtin(self) -> None:
+        session = self._session(spec=self._spec_without_markers())
+
+        self.assertEqual(
+            session.markers,
+            {name: tuple(words) for name, words in resume_probe.DEFAULT_MARKERS.items()},
+        )
+
+    def test_blank_markers_fall_back_to_builtin(self) -> None:
+        session = self._session(spec={**RESUME_SPEC, 'markers': {'领取邮件': ['  ']}})
+
+        self.assertEqual(
+            session.markers,
+            {name: tuple(words) for name, words in resume_probe.DEFAULT_MARKERS.items()},
+        )
+
+    def test_declared_markers_win(self) -> None:
+        session = self._session(spec={**RESUME_SPEC, 'markers': {'领取邮件': ['邮件：']}})
+
+        self.assertEqual(session.markers, {'领取邮件': ('邮件：',)})
+
+    def test_empty_segment_is_not_confirmed_without_declared_markers(self) -> None:
+        """副本里空跑的段，即便用户没在规则集里写证据，也不能被记成成功。"""
+        self.ledger.confirm(CHAIN, 'linr', self.period, 'a', '领取邮件')
+        session = self._session(spec=self._spec_without_markers())
+        session.prepare()
+        # 合成树脂段没有「合成"浓缩树脂"」，自动地脉花段没有「开始导航到地脉花奖励」
+        _write_log(self.log_path, _run_messages('__sc_resume_linr', 2, [
+            ['进入合成台'],
+            ['传送中'],
+        ]))
+
+        session.finish()
+
+        self.assertEqual(set(self.ledger.confirmed_ids(CHAIN, 'linr', self.period)), {'a'})
+
+
+class AdapterCatalogTest(unittest.TestCase):
+    """界面（脚本「高级」页的续跑开关）读的适配器自述。"""
+
+    def test_both_adapters_declare_themselves(self) -> None:
+        catalog = {item['id']: item for item in resume.adapters()}
+
+        self.assertIn(resume_bettergi.ADAPTER, catalog)
+        self.assertIn(resume_maa.ADAPTER, catalog)
+        for item in catalog.values():
+            self.assertTrue(item['name'])
+            self.assertTrue(item['short'])
+            self.assertTrue(item['desc'])
+            self.assertTrue(item['fields'])
+
+    def test_maa_fields_match_the_adapter_defaults(self) -> None:
+        """自述里的缺省值必须和适配器真用的值一致，否则界面提示会骗人。"""
+        catalog = {item['id']: item for item in resume.adapters()}
+        fields = {field['key']: field for field in catalog[resume_maa.ADAPTER]['fields']}
+
+        self.assertEqual(fields['configs_dir']['default'], 'config/configs')
+        self.assertEqual(fields['multi_config']['default'], 'config/multi_config.json')
+        self.assertEqual(fields['gui_log']['default'], 'debug/gui.log')
+        self.assertEqual(fields['maafw_log']['default'], 'debug/maafw.log')
+        # 细项也搬进了界面，缺省值同样要和 resume_maa 里真用的常量一致
+        self.assertEqual(fields['framework_tasks']['type'], 'list')
+        self.assertEqual(fields['framework_tasks']['default'], list(resume_maa.DEFAULT_FRAMEWORK_TASKS))
+        for key in ('end_on_finish', 'fail_on_task_error'):
+            self.assertEqual(fields[key]['type'], 'bool')
+            self.assertIs(fields[key]['default'], True)
+        self.assertEqual(fields['end_grace_seconds']['type'], 'int')
+        self.assertEqual(fields['end_grace_seconds']['default'], 30)
+
+    def test_bettergi_fields_match_the_adapter_defaults(self) -> None:
+        catalog = {item['id']: item for item in resume.adapters()}
+        fields = {field['key']: field for field in catalog[resume_bettergi.ADAPTER]['fields']}
+
+        self.assertEqual(fields['config_dir']['default'], 'User/OneDragon')
+        self.assertEqual(fields['user_config']['default'], 'User/config.json')
+        self.assertEqual(fields['log_dir']['default'], 'log')
+        self.assertEqual(fields['merge_state']['type'], 'bool')
+        self.assertIs(fields['merge_state']['default'], True)
+        self.assertEqual(fields['state_keys']['type'], 'list')
+        self.assertEqual(fields['state_keys']['default'], [])
+        self.assertEqual(fields['markers']['type'], 'pairs')
+        # 界面显示的内置默认 = resume_probe 真用的那份，两处不能各写一套
+        self.assertEqual(
+            fields['markers']['default'],
+            {name: list(words) for name, words in resume_probe.DEFAULT_MARKERS.items()},
+        )
+
+    def test_field_types_are_renderable(self) -> None:
+        """界面只认识自述声明过的控件类型，写错就会退回单行输入框骗人。"""
+        for item in resume.adapters():
+            for field in item['fields']:
+                self.assertIn(field['type'], resume._FIELD_TYPES, f"{item['id']}.{field['key']}")
+                self.assertTrue(field['label'], f"{item['id']}.{field['key']} 没写标题")
+                self.assertTrue(field['hint'], f"{item['id']}.{field['key']} 没写说明")
+
+    def test_resume_section_fully_covered_by_catalog(self) -> None:
+        """规则集 resume 段产出的每一个键，界面这一屏都得能改——
+        否则卡片上「这里就是全部内容」的话就是假的。"""
+        catalog = {item['id']: item for item in resume.adapters()}
+        common = {'enabled', 'adapter', 'period', 'never_skip', 'tasks'}
+        for profile_id, adapter in (('bettergi', resume_bettergi.ADAPTER), ('maa', resume_maa.ADAPTER)):
+            runtime = log_rules.runtime_rules(profile_id)['resume']
+            known = common | {field['key'] for field in catalog[adapter]['fields']}
+            self.assertEqual(runtime['adapter'], adapter)
+            for key in sorted(runtime):
+                self.assertIn(key, known, f'{profile_id} 的 resume.{key} 界面上改不了')
+
+    def test_adapter_without_meta_is_not_listed(self) -> None:
+        def factory(*_args):  # noqa: ANN001 - 占位工厂
+            return None
+
+        resume.register('temp_no_meta', factory)
+        self.addCleanup(resume._ADAPTERS.pop, 'temp_no_meta', None)
+        try:
+            ids = {item['id'] for item in resume.adapters()}
+            self.assertNotIn('temp_no_meta', ids)
+
+            resume.register('temp_with_meta', factory, meta={'name': '临时', 'fields': []})
+            self.addCleanup(resume._ADAPTER_META.pop, 'temp_with_meta', None)
+            ids = {item['id']: item for item in resume.adapters()}
+            self.assertEqual(ids['temp_with_meta']['short'], '临时')
+            # 没写 short 就退回 name；没写 name 就退回 id
+            self.assertEqual(ids[resume_bettergi.ADAPTER]['short'], 'BetterGI 副本')
+        finally:
+            resume._ADAPTERS.pop('temp_no_meta', None)
 
 
 if __name__ == '__main__':

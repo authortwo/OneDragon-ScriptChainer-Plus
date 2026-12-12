@@ -517,21 +517,40 @@ def _resume_params(profile: dict) -> dict:
     state_keys = [str(item).strip() for item in (cfg.get('state_keys') or []) if str(item).strip()]
     never_skip = [str(item).strip() for item in (cfg.get('never_skip') or []) if str(item).strip()]
 
-    return {
+    params: dict = {
         'enabled': True,
         'adapter': adapter,
         'period': str(cfg.get('period') or 'daily').strip(),
+        'tasks': tasks,
+        'never_skip': never_skip,
+    }
+    # BetterGI 适配器专用的键同样「只有规则集里写了才透传」：没写就让适配器用自己的
+    # 缺省值，别往别的适配器的脚本配置里塞一堆用不上的空键。
+    bettergi_cleaned = {
         'config_dir': str(cfg.get('config_dir') or '').strip(),
         'user_config': str(cfg.get('user_config') or '').strip(),
         'log_dir': str(cfg.get('log_dir') or '').strip(),
         'markers': markers,
-        'tasks': tasks,
-        'never_skip': never_skip,
         'merge_state': cfg.get('merge_state', True) is not False,
         'state_keys': state_keys,
-        **_maa_params(cfg),
     }
+    for key in _BETTERGI_KEYS:
+        if key in cfg and cfg.get(key) is not None:
+            params[key] = bettergi_cleaned[key]
+    params.update(_maa_params(cfg))
+    return params
 
+
+# BetterGI 适配器（bettergi_onedragon）专用声明：和 _MAA_KEYS 一样，
+# 只有规则集里写了才透传，没写的键由适配器用自己的缺省值。
+_BETTERGI_KEYS = (
+    'config_dir',
+    'user_config',
+    'log_dir',
+    'markers',
+    'merge_state',
+    'state_keys',
+)
 
 # MAA 适配器（maa_direct_run）专用声明：只有规则集里写了才透传，
 # 不给 BetterGI 的脚本配置塞一堆用不上的键。

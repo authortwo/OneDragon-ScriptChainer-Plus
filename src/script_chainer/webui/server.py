@@ -42,7 +42,7 @@ from script_chainer.config.script_config import (
     ScriptProcessName,
     ScriptType,
 )
-from script_chainer.services import chain_schedule, log_rules, push_settings
+from script_chainer.services import chain_schedule, log_rules, push_settings, resume
 from script_chainer.services import ai_analyzer
 from script_chainer.services.autostart import launch_daemon_now, launch_plan_now
 from script_chainer.services.elevated_runner import ensure_task_registered, task_registered
@@ -1382,6 +1382,14 @@ def create_app(on_theme_change=None, on_exit=None) -> FastAPI:
             },
             'chain': _chain_payload(body.chain),
         }
+
+    # ------------------------------------------------------------------
+    # 失败重跑续跑：适配器自述（脚本「高级」页的续跑开关按它渲染）
+    # ------------------------------------------------------------------
+
+    @app.get('/api/resume/adapters')
+    def list_resume_adapters() -> dict:
+        return {'adapters': resume.adapters()}
 
     # ------------------------------------------------------------------
     # AI 模型与日志分析

@@ -60,7 +60,7 @@ const SCRIPT_DEFAULTS = {
   activity_probe_progress_patterns: [], activity_probe_max_silence_seconds: 1800,
   activity_probe_loop_node_pattern: '', activity_probe_loop_window_seconds: 120,
   activity_probe_loop_max_distinct_nodes: 2, activity_probe_loop_min_hits: 30,
-  fail_fast: {}, stall: {}, loop: {},
+  fail_fast: {}, stall: {}, loop: {}, resume: {},
 };
 
 const FAIL_FAST_DEFAULTS = {
@@ -75,6 +75,105 @@ const LOOP_DEFAULTS = {
   same_state_repeats: 90, grace_seconds: 60,
   segment_start: '', segment_end: '', step_pattern: '', progress_pattern: '',
 };
+/* 失败重跑续跑：其余细项（适配器自己的路径、框架任务名等）按 adapters() 的字段渲染，
+   这里只放所有适配器都有的键。缺省即「不启用」，脚本失败后仍整条重跑。 */
+const RESUME_DEFAULTS = {
+  enabled: false, adapter: '', period: 'daily', never_skip: [], tasks: {},
+};
+const RESUME_PERIOD_LABEL = { daily: '按天记账', weekly: '按周记账' };
+
+/* 续跑适配器自述：来自 /api/resume/adapters，全局拉一次给列表和抽屉共用。
+   拉不到就退回显示适配器 id —— 已有配置照常生效，只是名字没法翻译。 */
+let RESUME_ADAPTERS = [];
+let resumeAdaptersLoading = null;
+
+function loadResumeAdapters() {
+  if (resumeAdaptersLoading) return resumeAdaptersLoading;
+  resumeAdaptersLoading = api('/api/resume/adapters')
+    .then((payload) => {
+      RESUME_ADAPTERS = payload.adapters || [];
+      return RESUME_ADAPTERS;
+    })
+    .catch(() => {
+      resumeAdaptersLoading = null;
+      return RESUME_ADAPTERS;
+    });
+  return resumeAdaptersLoading;
+}
+
+function resumeAdapterMeta(id) {
+  return RESUME_ADAPTERS.find((item) => item.id === id) || null;
+}
+
+function resumeShortName(id) {
+  if (!id) return '未选适配器';
+  const meta = resumeAdapterMeta(id);
+  return (meta && meta.short) || id;
+}
+
+/* 续跑细项的「表单文本 ↔ resume 里的值」互转。
+   界面只认后端 adapters() 给的 type，新增字段不用改这段代码。 */
+const resumeLines = (text) => String(text == null ? '' : text)
+  .split('\n').map((line) => line.trim()).filter(Boolean);
+
+function resumeParseList(text) {
+  return resumeLines(text);
+}
+
+function resumeParseMap(text, separator) {
+  // 冒号允许半角或全角：任务名后面顺手打出的常常是「：」
+  const seps = Array.isArray(separator) ? separator : [separator];
+  const out = {};
+  resumeLines(text).forEach((line) => {
+    let index = -1;
+    let length = 0;
+    seps.forEach((sep) => {
+      const at = line.indexOf(sep);
+      if (at > 0 && (index < 0 || at < index)) {
+        index = at;
+        length = sep.length;
+      }
+    });
+    if (index < 0) return;
+    const key = line.slice(0, index).trim();
+    const value = line.slice(index + length).trim();
+    if (key && value) out[key] = value;
+  });
+  return out;
+}
+
+const resumePairsSeparator = /[,，]/;
+
+function resumeParsePairs(text) {
+  const out = {};
+  resumeLines(text).forEach((line) => {
+    const index = line.indexOf('=');
+    if (index <= 0) return;
+    const key = line.slice(0, index).trim();
+    const words = line.slice(index + 1).split(resumePairsSeparator)
+      .map((word) => word.trim()).filter(Boolean);
+    if (key && words.length) out[key] = words;
+  });
+  return out;
+}
+
+function resumeValueText(kind, value) {
+  if (kind === 'list') return (Array.isArray(value) ? value : []).join('\n');
+  if (kind === 'map') {
+    return Object.entries(value && typeof value === 'object' ? value : {})
+      .map(([key, item]) => `${key}: ${item}`).join('\n');
+  }
+  if (kind === 'pairs') {
+    return Object.entries(value && typeof value === 'object' ? value : {})
+      .map(([key, words]) => `${key} = ${(Array.isArray(words) ? words : [words]).join(', ')}`).join('\n');
+  }
+  if (value == null) return '';
+  return String(value);
+}
+
+const resumeBoolValue = (field, value) => (
+  value === undefined || value === null ? field.default === true : value !== false
+);
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -248,13 +347,16 @@ function ruleSummary(script) {
   const rawFailFast = script.fail_fast || {};
   const rawStall = script.stall || {};
   const rawLoop = script.loop || {};
+  const rawResume = script.resume || {};
   const failFast = { ...FAIL_FAST_DEFAULTS, ...rawFailFast };
   const stall = { ...STALL_DEFAULTS, ...rawStall };
   const loop = { ...LOOP_DEFAULTS, ...rawLoop };
+  const resumeSpec = { ...RESUME_DEFAULTS, ...rawResume };
   // 是否「配过」看原始对象，避免默认值把空配置也算成已启用
   const hasFailFast = Object.keys(rawFailFast).length > 0;
   const hasStall = Object.keys(rawStall).length > 0;
   const hasLoop = Object.keys(rawLoop).length > 0;
+  const hasResume = Object.keys(rawResume).length > 0;
   const errorPatterns = (failFast.error_patterns || []).filter(Boolean);
   const errorOn = hasFailFast && failFast.enabled !== false && errorPatterns.length > 0;
   const stallOn = hasStall && stall.enabled !== false;
@@ -262,6 +364,10 @@ function ruleSummary(script) {
   // 段内轮转要显式 runtime: true 且段起点/步进正则齐全才参与运行时终止
   const loopOn = loopConfigured && loop.enabled !== false && loop.runtime === true
     && !!(loop.segment_start && loop.step_pattern);
+  // 续跑要「开着 + 选了适配器」才真会生效：适配器为空时运行器按整条重跑处理
+  const resumeConfigured = hasResume;
+  const resumeOn = resumeConfigured && resumeSpec.enabled !== false
+    && !!(resumeSpec.adapter || '').trim();
   const stops = failFast.action === 'stop_task' || failFast.stop === true;
   return {
     error: errorOn,
@@ -277,6 +383,11 @@ function ruleSummary(script) {
     loopSteps: Number(loop.min_iterations) || 0,
     loopProgress: Number(loop.max_progress) || 0,
     loopRepeats: Number(loop.same_state_repeats) || 0,
+    resume: resumeOn,
+    resumePending: resumeConfigured && !resumeOn,
+    resumeAdapter: (resumeSpec.adapter || '').trim(),
+    resumePeriod: RESUME_PERIOD_LABEL[resumeSpec.period] ? resumeSpec.period : 'daily',
+    // 日志规则三块的计数口径保持不变，续跑是独立能力，不算进「规则覆盖」
     count: (errorOn ? 1 : 0) + (stallOn ? 1 : 0) + (loopOn ? 1 : 0),
   };
 }
@@ -293,6 +404,9 @@ function ruleDetails(rules) {
   if (rules.loop || rules.loopPending) {
     items.push(`轮转 ${rules.loopSteps} 步 · 不同状态 ≤${rules.loopProgress} · 同状态 ≥${rules.loopRepeats}`
       + (rules.loop ? '' : ' · 仅试跑'));
+  }
+  if (rules.resume) {
+    items.push(`续跑 ${resumeShortName(rules.resumeAdapter)} · ${RESUME_PERIOD_LABEL[rules.resumePeriod]}`);
   }
   return items;
 }
@@ -328,6 +442,8 @@ function stripDerived(scripts) {
 }
 
 function ChainsPage({ data, refresh, notify }) {
+  // 续跑适配器自述给脚本列表的「续跑」标签用，全局拉一次即可
+  useEffect(() => { loadResumeAdapters(); }, []);
   const [selected, setSelected] = useState('');
   const [chain, setChain] = useState(null);
   const [scripts, setScripts] = useState([]);
@@ -716,6 +832,15 @@ function ChainsPage({ data, refresh, notify }) {
                                   ${rules.loopPending
                                     ? html`<span class="tag tag-empty" title="段内轮转已配置但未开启「运行时终止」，只在日志规则页试跑时生效">轮转·仅试跑</span>`
                                     : null}
+                                  ${rules.resume
+                                    ? html`<span
+                                        class="tag tag-rule"
+                                        title=${`失败重跑续跑（${resumeShortName(rules.resumeAdapter)} · ${RESUME_PERIOD_LABEL[rules.resumePeriod]}）：重跑时跳过已确认成功的任务`}
+                                      >续跑</span>`
+                                    : null}
+                                  ${rules.resumePending
+                                    ? html`<span class="tag tag-empty" title="续跑已配置但没选适配器或本机不认这个适配器，运行时仍按整条重跑">续跑·未生效</span>`
+                                    : null}
                                   ${!rules.count && !rules.loopPending
                                     ? html`<span class="tag tag-empty" title="未启用日志规则：命中也只是超时兜底，不会因日志内容终止">无日志规则</span>`
                                     : null}
@@ -792,9 +917,16 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
   const failFast = { ...FAIL_FAST_DEFAULTS, ...(script.fail_fast || {}) };
   const stall = { ...STALL_DEFAULTS, ...(script.stall || {}) };
   const loop = { ...LOOP_DEFAULTS, ...(script.loop || {}) };
+  const resumeSpec = { ...RESUME_DEFAULTS, ...(script.resume || {}) };
+  // 与运行器同口径：开着 + 认得的适配器才真会续跑
+  const resumeOn = (script.resume || {}).enabled !== false
+    && !!(resumeSpec.adapter || '').trim()
+    && Object.keys(script.resume || {}).length > 0;
   const [ruleProfiles, setRuleProfiles] = useState([]);
   const [rulePick, setRulePick] = useState('');
   const [ruleBusy, setRuleBusy] = useState(false);
+  const [resumeAdapters, setResumeAdapters] = useState(RESUME_ADAPTERS);
+  const resumeMeta = resumeAdapters.find((item) => item.id === resumeSpec.adapter) || null;
   const processNames = Array.isArray(script.script_process_name) ? script.script_process_name : [];
 
   const gameValue = script.game_process_name || '';
@@ -811,6 +943,41 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
   const patchFailFast = (patch) => onChange({ fail_fast: { ...failFast, ...patch } });
   const patchStall = (patch) => onChange({ stall: { ...stall, ...patch } });
   const patchLoop = (patch) => onChange({ loop: { ...loop, ...patch } });
+  /* 续跑段：留空的细项一律删键，让适配器用自己的缺省值，别往配置里写空串。
+     enabled=false 要保留——那是「我配过但先关掉」，比删掉整段更可回复。 */
+  const cleanResume = (value) => {
+    const out = {};
+    Object.entries(value).forEach(([key, raw]) => {
+      if (raw === null || raw === undefined) return;
+      if (typeof raw === 'string') {
+        const text = raw.trim();
+        if (text) out[key] = text;
+        return;
+      }
+      if (Array.isArray(raw)) {
+        const list = raw.map((item) => String(item).trim()).filter(Boolean);
+        if (list.length) out[key] = list;
+        return;
+      }
+      if (typeof raw === 'object') {
+        const entries = Object.entries(raw).filter(([, item]) => item !== '' && item !== null && item !== undefined);
+        if (entries.length) out[key] = Object.fromEntries(entries);
+        return;
+      }
+      out[key] = raw;
+    });
+    return out;
+  };
+  const patchResume = (patch) => onChange({ resume: cleanResume({ ...resumeSpec, ...patch }) });
+  const pickResumeAdapter = (adapter) => {
+    const next = { ...resumeSpec, adapter };
+    // 换适配器时清掉上一个适配器自己的路径细项，别在配置里留一堆用不上的键
+    resumeAdapters.forEach((item) => {
+      if (item.id === adapter) return;
+      (item.fields || []).forEach((field) => { delete next[field.key]; });
+    });
+    onChange({ resume: cleanResume(next) });
+  };
   const patchProcessNames = (text) => onChange({
     script_process_name: text.split(',').map((item) => item.trim()).filter(Boolean),
   });
@@ -825,6 +992,9 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
     api('/api/rules')
       .then((payload) => { if (alive) setRuleProfiles(payload.profiles || []); })
       .catch(() => {});
+    loadResumeAdapters()
+      .then((list) => { if (alive) setResumeAdapters(list); })
+      .catch(() => {});
     return () => { alive = false; };
   }, [tab]);
 
@@ -837,6 +1007,7 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
       const errors = rules.filter((r) => r.level === 'fatal' || r.level === 'task').map((r) => r.match);
       const ignores = rules.filter((r) => r.level === 'ignore').map((r) => r.match);
       const ff = { ...FAIL_FAST_DEFAULTS, ...(profile.fail_fast || {}) };
+      const profileResume = cleanResume(profile.resume || {});
       onChange({
         fail_fast: {
           ...ff,
@@ -846,8 +1017,13 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
         },
         stall: { ...STALL_DEFAULTS, ...(profile.stall || {}) },
         loop: { ...LOOP_DEFAULTS, ...(profile.loop || {}) },
+        // 规则集没声明续跑就别动现有配置，否则填一次规则就把续跑清空了
+        ...(Object.keys(profileResume).length ? { resume: profileResume } : {}),
       });
-      notify(`已填入「${profile.name}」：${errors.length} 条错误规则、${ignores.length} 条忽略规则`);
+      notify(`已填入「${profile.name}」：${errors.length} 条错误规则、${ignores.length} 条忽略规则`
+        + (Object.keys(profileResume).length
+          ? `、续跑适配器 ${resumeShortName(profileResume.adapter) || '未声明'}`
+          : ''));
     } catch (e) {
       notify(e.message, true);
     } finally {
@@ -1076,7 +1252,7 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
           <div class="rule-head">
             <div class="grow">
               <div class="rule-title">规则来源</div>
-              <div class="rule-desc">用按真实日志校准过的规则集一键填入下面三块，填完仍可逐项修改</div>
+              <div class="rule-desc">用按真实日志校准过的规则集一键填入下面四块，填完仍可逐项修改</div>
             </div>
             <${Icon} name="scroll-text" size=${14} />
           </div>
@@ -1097,8 +1273,8 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
                   ? `当前游戏（${gameText}）还没有匹配的规则集，可到「日志规则」页加载支持该游戏的 .yml。`
                   : '还没有可用规则集，可到「日志规则」页加载 .yml 后再回来。')
               : gameValue
-                ? `只显示支持「${gameText}」的规则集；填入会覆盖下面三块，但不保存。`
-                : '为脚本设置游戏后，这里只显示支持该游戏的规则集；填入会覆盖下面三块，但不保存。'}
+                ? `只显示支持「${gameText}」的规则集；填入会覆盖下面四块（规则集没声明续跑时保留现有续跑配置），但不保存。`
+                : '为脚本设置游戏后，这里只显示支持该游戏的规则集；填入会覆盖下面四块（规则集没声明续跑时保留现有续跑配置），但不保存。'}
           </div>
         </div>
 
@@ -1225,6 +1401,112 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
           ${loop.enabled && (!(loop.segment_start || '').trim() || !(loop.step_pattern || '').trim())
             ? html`<div class="field-hint">段起点与步进正则必须都填，否则运行时不会启用轮转判定。</div>`
             : null}
+        </div>
+
+        <div class="rule-box">
+          <div class="rule-head">
+            <div class="grow">
+              <div class="rule-title">失败重跑续跑</div>
+              <div class="rule-desc">
+                ${resumeOn
+                  ? `已启用「${resumeShortName(resumeSpec.adapter)}」：本周期内已确认成功的任务，重跑时直接跳过`
+                  : '开启后脚本失败重跑不再从头再来：适配器生成临时副本配置、只跑没成功的任务，收尾把工具配置还原干净'}
+              </div>
+            </div>
+            <${Switch} on=${resumeOn} onChange=${(value) => patchResume({ enabled: value })} />
+          </div>
+          <${Field} label="适配器" hint="决定用哪个工具的副本机制与记账方式；不选则开关无效">
+            <select class="input" value=${resumeSpec.adapter || ''} onChange=${(e) => pickResumeAdapter(e.target.value)}>
+              <option value="">未选择…</option>
+              ${resumeAdapters.map((item) => html`<option value=${item.id} key=${item.id}>${item.name}</option>`)}
+            </select>
+          <//>
+          ${resumeSpec.adapter && resumeAdapters.length && !resumeMeta
+            ? html`<div class="field-hint">
+                规则集里写的适配器 <code>${resumeSpec.adapter}</code> 本机程序不认识，
+                运行时会按「不启用续跑」整条重跑。改成本列表里的，或升级本程序。
+              </div>`
+            : null}
+          ${resumeMeta ? html`<div class="field-hint">${resumeMeta.desc}</div>` : null}
+          <${Field} label="账本周期" hint="按天则每天第一次运行从头开始；按周则每个自然周从头开始">
+            <div class="row" style=${{ gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                class=${'chip-toggle' + (resumeSpec.period !== 'weekly' ? ' on' : '')}
+                onClick=${() => patchResume({ period: 'daily' })}
+              >按天记账</button>
+              <button
+                class=${'chip-toggle' + (resumeSpec.period === 'weekly' ? ' on' : '')}
+                onClick=${() => patchResume({ period: 'weekly' })}
+              >按周记账</button>
+            </div>
+          <//>
+          <${Field}
+            label="永不跳过的任务"
+            hint="每行一个任务名，支持 * 通配（如 *启动*）。命中的任务即使账本里记为成功也照跑，用于启动/退出游戏这类后续任务的前提"
+          >
+            <textarea
+              class="input mono"
+              rows="2"
+              placeholder="*启动*&#10;*退出*"
+              value=${(resumeSpec.never_skip || []).join('\n')}
+              onInput=${(e) => patchResume({
+                never_skip: e.target.value.split('\n').map((item) => item.trim()).filter(Boolean),
+              })}
+            ></textarea>
+          <//>
+          <${Field}
+            label="单任务账本周期"
+            hint="每行「任务名: weekly」，让个别任务按自然周记账，其余按上面的周期。周常任务（周本、每周秘境）跨天重跑不该重做就写这里"
+          >
+            <textarea
+              class="input mono"
+              rows="2"
+              placeholder="自动首领讨伐: weekly"
+              value=${resumeValueText('map', resumeSpec.tasks)}
+              onInput=${(e) => patchResume({ tasks: resumeParseMap(e.target.value, [':', '：']) })}
+            ></textarea>
+          <//>
+          ${((resumeMeta && resumeMeta.fields) || []).map((field) => {
+            const kind = field.type || 'text';
+            const raw = resumeSpec[field.key];
+            const placeholder = kind === 'bool' ? '' : resumeValueText(kind, field.default);
+            const hintText = kind === 'bool'
+              ? `${field.hint}　这一项从没动过时用内置默认：${field.default === false ? '关' : '开'}`
+              : `${field.hint}　留空则用程序内置默认：${placeholder || '(无)'}`;
+            return html`<${Field} key=${field.key} label=${field.label} hint=${hintText}>
+              ${kind === 'bool' ? html`<${Switch}
+                on=${resumeBoolValue(field, raw)}
+                onChange=${(value) => patchResume({ [field.key]: value })}
+              />` : null}
+              ${kind === 'list' || kind === 'map' || kind === 'pairs' ? html`<textarea
+                class="input mono"
+                rows=${kind === 'pairs' ? '4' : '2'}
+                placeholder=${placeholder}
+                value=${resumeValueText(kind, raw)}
+                onInput=${(e) => patchResume({
+                  [field.key]: kind === 'list'
+                    ? resumeParseList(e.target.value)
+                    : (kind === 'pairs' ? resumeParsePairs(e.target.value) : resumeParseMap(e.target.value, [':', '：'])),
+                })}
+              ></textarea>` : null}
+              ${kind === 'int' ? html`<input class="input mono" type="number" min="0" step="1"
+                value=${raw == null || raw === '' ? '' : String(raw)}
+                placeholder=${placeholder}
+                onInput=${(e) => {
+                  const num = parseInt(e.target.value, 10);
+                  patchResume({ [field.key]: Number.isFinite(num) ? Math.max(0, num) : '' });
+                }} />` : null}
+              ${kind === 'text' ? html`<input class="input mono" type="text"
+                value=${raw == null ? '' : String(raw)}
+                placeholder=${placeholder}
+                onInput=${(e) => patchResume({ [field.key]: e.target.value })} />` : null}
+            <//>`;
+          })}
+          <div class="field-hint">
+            账本按脚本链隔离：两条链用同一个工具配置也不会互相跳过对方的成功任务。
+            这一屏就是脚本配置里 <code>resume</code> 段的全部内容，改完点「完成」即写入脚本链；
+            规则集里的 resume 段更全（含证据词的来龙去脉），到「日志规则」页「应用到脚本」会整段覆盖这里。
+          </div>
         </div>
       </div>` : null}
     </div>

@@ -3,6 +3,9 @@
 脚本配置的 ``resume`` 段声明用哪个适配器（``adapter``）以及工具相关的路径。
 这里只管「声明解析 + 适配器查找」，具体工具怎么生成副本、怎么自检、怎么记账
 由各自的适配器实现 —— 新增工具只需要再写一个适配器模块并注册进来。
+
+适配器注册时可以带一份自述（``meta``），``adapters()`` 把它交给界面，
+脚本「高级」页的续跑开关与细项输入框就是照着这份自述渲染的。
 """
 
 from __future__ import annotations
@@ -56,11 +59,95 @@ class ResumeSession:
 
 AdapterFactory = Callable[[ScriptConfig, dict, ResumeLedger, str], ResumeSession]
 _ADAPTERS: dict[str, AdapterFactory] = {}
+_ADAPTER_META: dict[str, dict] = {}
 
 
-def register(adapter: str, factory: AdapterFactory) -> None:
-    """登记一个适配器；``adapter`` 就是规则集 ``resume.adapter`` 里写的名字。"""
-    _ADAPTERS[str(adapter).strip()] = factory
+def register(adapter: str, factory: AdapterFactory, meta: dict | None = None) -> None:
+    """登记一个适配器；``adapter`` 就是规则集 ``resume.adapter`` 里写的名字。
+
+    Args:
+        adapter: 适配器 id，写进规则集与脚本配置的 ``resume.adapter``。
+        factory: 会话工厂。
+        meta: 给界面用的自述（见 :func:`adapters`）。不传就只登记工厂，
+            界面下拉里不会出现这个适配器 —— 新写适配器时应当带上，
+            否则用户只能在 yml 里手写 id。
+    """
+    key = str(adapter).strip()
+    _ADAPTERS[key] = factory
+    if meta is not None:
+        _ADAPTER_META[key] = dict(meta)
+
+
+_FIELD_TYPES = ('text', 'bool', 'int', 'list', 'map', 'pairs')
+"""界面按这个类型渲染字段：
+    text  单行文本（相对工具目录的路径）
+    bool  开关
+    int   整数，留空 = 用内置默认
+    list  每行一项的字符串名单
+    map   每行「名字: 值」
+    pairs 每行「名字 = 词1, 词2」（任务名 → 多个证据词）
+"""
+
+
+def _field(item: dict) -> dict:
+    """把自述里的一个字段整理成界面能直接渲染的形状。"""
+    kind = str(item.get('type') or 'text').strip()
+    if kind not in _FIELD_TYPES:
+        kind = 'text'
+    default = item.get('default', '')
+    if kind == 'bool':
+        default = default is not False and str(default) not in ('', '0', 'false', 'False')
+    elif kind == 'int':
+        try:
+            default = int(default)
+        except (TypeError, ValueError):
+            default = 0
+    elif kind == 'list':
+        default = [str(x).strip() for x in (default or []) if str(x).strip()] \
+            if isinstance(default, (list, tuple)) else []
+    elif kind in ('map', 'pairs'):
+        default = dict(default) if isinstance(default, dict) else {}
+    else:
+        default = str(default or '')
+    out = {
+        'key': str(item.get('key') or '').strip(),
+        'label': str(item.get('label') or ''),
+        'hint': str(item.get('hint') or ''),
+        'type': kind,
+        'default': default,
+    }
+    example = item.get('example')
+    if example:
+        out['example'] = example
+    return out
+
+
+def adapters() -> list[dict]:
+    """列出登记了自述的适配器，供界面渲染开关与细项字段。
+
+    每项：``id`` / ``name`` / ``short`` / ``desc`` / ``fields``（适配器自己的 resume 键），
+    ``fields`` 里的元素是 ``key`` / ``label`` / ``hint`` / ``type`` / ``default``
+    （见 :data:`_FIELD_TYPES`）。
+    没写 ``meta`` 的适配器不列出——界面宁可让用户去改规则集，也不要摆一个下拉
+    让用户选一个说不清用途的 id。
+    """
+    out: list[dict] = []
+    for adapter_id in _ADAPTERS:
+        meta = _ADAPTER_META.get(adapter_id)
+        if not meta:
+            continue
+        out.append({
+            'id': adapter_id,
+            'name': str(meta.get('name') or adapter_id),
+            'short': str(meta.get('short') or meta.get('name') or adapter_id),
+            'desc': str(meta.get('desc') or ''),
+            'fields': [
+                _field(item)
+                for item in (meta.get('fields') or [])
+                if isinstance(item, dict) and str(item.get('key') or '').strip()
+            ],
+        })
+    return out
 
 
 def build_session(
