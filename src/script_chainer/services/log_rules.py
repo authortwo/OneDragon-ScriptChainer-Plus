@@ -8,10 +8,12 @@
 - ``stall``：同一行在窗口内反复出现，判原地打转；
 - ``loop``：状态机原地轮转，判状态卡死（试跑诊断用）。
 
-两种日志排版都支持：
+三种日志排版都支持：
 
 - BetterGI：``[时:分:秒.毫秒] [INF] [线程] Logger``，消息在下一行；
-- MAA（MaaFW）：``[年-月-日 时:分:秒.毫秒][INF][Px][Tx][文件][L行][函数] 消息``。
+- MAA（MaaFW 框架）：``[年-月-日 时:分:秒.毫秒][INF][Px][Tx][文件][L行][函数] 消息``；
+- MAA（MFW 界面日志，即运行器实际看到的 stdout）：
+  ``[年-月-日 时:分:秒,毫秒][INFO][文件.py][L行][函数] | 消息``，整行原文进记录。
 
 ``loop`` 的段切分与步进取自配置，不再写死「状态机」字样：MAA 用
 ``task start`` / ``task end`` 分段、``Node.PipelineNode.Starting`` 作步进，
@@ -52,6 +54,16 @@ _HEAD_BETTERGI = re.compile(
 _HEAD_MAA = re.compile(
     r'^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\]\[([A-Z]{3})\]'
     r'\[Px\d+\]\[Tx\d+\]\[[^\]]+\]\[L\d+\]\[[^\]]+\]\s?(.*)$'
+)
+# MFW 界面日志记录头（mab.exe 的 stdout 与 debug/gui.log）：
+# [时间][级别][文件.py][L行][函数] | 消息
+# 与框架排版的区别：没有 [Px][Tx]，级别是 INFO/DEBUG/WARNING/ERROR 全称。
+# 这条流才是运行器真正喂给规则的东西（框架日志只有 ERR 级会进 stdout），
+# 不认这个头的话，整份 gui.log 会变成「无时间、无级别」的纯文本，
+# 试跑既报不出级别分布，也算不出打转窗口。
+_HEAD_MAA_GUI = re.compile(
+    r'^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})[,.](\d{3})\]\[([A-Z]+)\]'
+    r'\[[^\]]+\]\[L\d+\]\[[^\]]+\]'
 )
 # 一条龙(one_dragon) 记录头：[时间] [文件.py 行号] [级别]: 消息
 # 第二个方括号是「来源文件 行号」而不是级别，级别在第三个方括号后面带冒号，
@@ -609,8 +621,8 @@ def _log_files(target: Path, spec: dict | None = None) -> list[Path]:
 def _records_from_lines(lines, file_name: str):
     """按记录头切分一段行文本，逐条产出记录。
 
-    同时认一条龙、MaaFW、BetterGI 三种头，逐行判断，混放目录也能读。
-    每条记录带 ``fmt``（来源排版），试跑据此报出日志格式。
+    同时认一条龙、MaaFW 框架、MFW 界面日志、BetterGI 四种头，逐行判断，混放目录
+    也能读。每条记录带 ``fmt``（来源排版），试跑据此报出日志格式。
     """
     cur: dict | None = None
     for raw in lines:
@@ -632,6 +644,17 @@ def _records_from_lines(lines, file_name: str):
             text = head.group(3).strip()
             cur = {'file': file_name, 'time': head.group(1), 'level': head.group(2),
                    'lines': [text] if text else [], 'fmt': 'maa'}
+            continue
+        head = _HEAD_MAA_GUI.match(line)
+        if head:
+            if cur:
+                yield cur
+            # 整行原文一起进 lines：运行时喂给 LogRuleMonitor 的就是这一行，
+            # 试跑只留消息的话，按整行写的规则会「试跑 0 命中、运行时命中」
+            cur = {'file': file_name,
+                   'time': f'{head.group(1)}.{head.group(2)}',
+                   'level': head.group(3),
+                   'lines': [line], 'fmt': 'maa'}
             continue
         head = _HEAD_BETTERGI.match(line)
         if head:

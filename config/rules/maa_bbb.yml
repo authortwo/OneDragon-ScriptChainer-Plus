@@ -10,6 +10,16 @@
 #   rules[*].level = fatal/task  → 任务级错误，运行时命中即判失败
 #   stall / loop                 → 卡死打转，按同一行频率与同节点连续次数判定
 #
+# ⚠ 适用边界（2026-12-12 复核，务必先读）：本文件是**框架日志（maafw.log）的诊断规则集**，
+#   不是运行时规则集。运行器喂给规则的 stdout 是 MFW 的 Python 日志（gui.log 那套排版），
+#   框架行只有 ERR 级会被转发。实测 12 段运行共 4,326 行里：
+#     task end [ret=false] / Task timeout / invalid node id / Node.PipelineNode.Failed /
+#     save on error to / cache is empty  ——  命中全部为 0；
+#   也就是说除了 env.device-lost，下面整张规则表与 loop 的段边界（task start: / task end:）
+#   在运行时都不会触发，「应用到脚本」后这条流等于没被监控。
+#   运行时请用同目录的 maa.yml（按 stdout 流校准，含 resume 段）；
+#   本文件留给「翻 maafw.log 查失败原因」和试跑对比，不要覆盖 maa.yml 的脚本配置。
+#
 # 用法（界面「日志规则」页）：
 #   1. 加载本文件 → 选日志目录试跑，看每条规则的真实命中与样例；
 #   2. 点「应用到脚本」→ 把 fail_fast / stall 写进脚本链的脚本配置，运行时生效。

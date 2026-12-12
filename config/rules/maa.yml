@@ -1,0 +1,391 @@
+# ============================================================================
+# MAA 日志规则集 · 崩坏3（mab.exe 直跑，运行时口径）
+#
+# 与 maa_bbb.yml 的区别：那份是按 maafw.log（框架日志）校准的**诊断**规则集，
+# 运行时几乎全部落空；这份是按运行器真正喂给规则的 stdout 流校准的。
+#
+# 依据（2026-12-12 只读统计，未启动游戏、未改工具配置）：
+#   1. debug/gui.log + gui.log.2026-12-09/10/11 共 4 份、5,080 条记录
+#      （INFO 2,607 / DEBUG 2,264 / WARNING 171 / ERROR 38，另有 586 行无头续行）；
+#   2. 运行器日志里 12 段 MAA 运行的 `[脚本] ` 行，共 4,326 行 —— 这才是运行时口径：
+#      gui 排版 3,729 行、无头续行 504 行、空行 66 行、**MaaFW 框架排版只有 27 行**。
+#
+# 关键结论（决定了这份规则集怎么写）：
+#   - 运行器看到的是 MFW 的 Python 日志（gui.log 那套排版），不是 maafw.log。
+#     `task start:` / `task end:` / `ret=false` / `cache is empty` /
+#     `Node.PipelineNode` / `Task timeout` 在 12 段运行里**命中 0 次** ——
+#     maa_bbb.yml 的规则表因此在运行时全部落空。
+#   - 框架日志只有 ERR 级会进 stdout（实测 27 行，全是截图失联三连：
+#     GetDC failed / failed to screencap / controller screencap failed）。
+#   - gui 排版的级别是 [INFO]/[DEBUG]/[WARNING]/[ERROR]，没有三字母级别标记，
+#     所以 stall.ignore_levels（只认 [DBG]/[TRC] 这类）对这条流失效，噪音必须
+#     靠 ignore 规则按消息文本排掉。
+#   - 因此本规则集**全部按消息文本匹配、不用 ^ $ 锚定**：试跑（probe）与运行时
+#     喂进来的都是整行原文，只有不锚定才能保证两边结论一致。
+#
+# 用法（界面「日志规则」页）：
+#   1. 加载本文件 → 选 D:\Games\Tools\Maa_bbb\debug 试跑，看每条规则的真实命中；
+#   2. 点「应用到脚本」→ 把 fail_fast / stall / loop / resume 写进脚本配置。
+#
+# 试跑看不到的东西：截图失联三连（env.device-lost）只出现在运行器的 stdout 里，
+# gui.log 里没有；要用运行器日志验证这条规则，见文末「验证」一节。
+# ============================================================================
+
+version: 1
+id: maa
+name: MAA（崩坏3 · 直跑运行时）
+description: 按运行器实际看到的 stdout 流校准的任务级错误与打转判定
+
+# 支持的游戏：取脚本配置里的游戏进程名，可写多个；留空表示通用。
+games: ['BH3.exe']
+
+source:
+  log_dir: D:\Games\Tools\Maa_bbb\debug
+  files: 4
+  records: 5080
+  err: 38
+  wrn: 171
+  # 运行时口径的取样：运行器日志里 12 段 MAA 运行，共 4,326 行
+  runtime_segments: 12
+  runtime_lines: 4326
+
+# ---------------------------------------------------------------------------
+# 试跑取样：只挑 gui.log*（MFW 的 Python 排版），同目录的 maafw*.log 是框架
+# 日志、updater.log / crash.log 排版不同，混读会让记录数虚高、正则全部落空。
+# ---------------------------------------------------------------------------
+probe:
+  include: ['gui.log*']
+  max_files: 6
+
+# ---------------------------------------------------------------------------
+# 运行时参数：写进脚本配置的 fail_fast 段
+# error_patterns 不手写，全部由 level=fatal/task 的规则自动汇总
+# ---------------------------------------------------------------------------
+fail_fast:
+  enabled: true
+  # 只登记、不终止。MAA 一条任务失败（体力不足、关卡未解锁）后面还有别的任务
+  # 能做，直接杀进程等于放弃整轮。登记项会写进运行报告。
+  # 想恢复「命中即终止」改成 stop_task。
+  action: report
+  # report 动作下宽限只决定「什么时候登记」，不影响是否终止，所以按实测取短：
+  #   - 任务级失败（任务 'X' 执行失败）命中后还会跑 6~26 分钟，多长的宽限都来得及；
+  #   - 致命错误（管理员权限 / 找不到窗口 / 设备连接失败）命中后 1.2~1.5 秒进程就结束，
+  #     60 秒宽限意味着它们永远等不到登记（实测 4 段运行全部落空）。
+  # 取 15 秒：任务级失败照常登记，致命错误只要进程还活着就能登记。
+  # 若改成 stop_task，15 秒也够一次快速自愈，但救不回已经退出的进程。
+  grace_seconds: 15
+
+# ---------------------------------------------------------------------------
+# 运行时参数：写进脚本配置的 stall 段（同一行反复出现 = 原地打转）
+#
+# 这条流的行频远低于框架日志：不加任何过滤时，3 分钟窗口内同一归一化行的最大
+# 重复是 39（[LogImage] Got frame），只忽略 DEBUG 时是 23（未找到语言 zh_cn），
+# 排掉下面全部 ignore 规则后实测最大 8（Traceback (most recent call last):）。
+# 阈值取 40 ≈ 它的 5 倍，只兜「极端刷屏」，真正的卡死形态（界面停住不再打日志）
+# 由静默超时与活跃度探针负责。
+#
+# 对比 maa_bbb.yml 的 900：那是按框架日志每秒几十行的行频校准的，照搬到这条流
+# 等于永久关闭打转检测。
+#
+# 不要写 ignore_levels：这条流没有 [DBG]/[TRC] 这类三字母级别标记，写了也不生效。
+# ---------------------------------------------------------------------------
+stall:
+  enabled: true
+  window_minutes: 3
+  min_repeats: 40
+  grace_seconds: 60
+
+# ---------------------------------------------------------------------------
+# loop：关闭。
+# 段内轮转要看 `task start:` / `Node.PipelineNode.Starting` 这些节点级事件，
+# 它们只写进 maafw.log，**不进 stdout**（12 段运行命中 0 次），运行时无从判定。
+# 需要识别「体力不足提示刷几百次」这类形态，请用脚本配置里的活跃度探针
+# （activity_probe_*）去读 maafw.log，而不是这里的 loop。
+# ---------------------------------------------------------------------------
+loop:
+  enabled: false
+
+# ---------------------------------------------------------------------------
+# 失败重跑续跑（maa_direct_run 适配器）
+#
+# 前提：脚本启动参数必须带 `--config-id <原配置 id>`（`--config-id=<id>` 也认），
+# 适配器只把 id 换成未登记的副本 id，其余参数原样保留；找不到就按配置错误处理。
+# 路径都相对工具目录（脚本路径所在目录），缺省即下列值。
+# ---------------------------------------------------------------------------
+resume:
+  enabled: true
+  adapter: maa_direct_run
+  # 账本周期：daily 按天失效，weekly 按自然周失效
+  period: daily
+  configs_dir: config/configs
+  multi_config: config/multi_config.json
+  gui_log: debug/gui.log
+  maafw_log: debug/maafw.log
+  # 框架任务：不打任务开始行，永远不会被确认成功，禁用它们整轮都跑不起来
+  framework_tasks: [PreTask, Controller, Resource, Post-Action]
+  # 永远不跳过的任务名（支持 * 通配）：启动/退出游戏是后面任务的前提
+  never_skip: ['*启动*', '*退出*']
+  # MAA 跑完不会自己退出（GUI 常驻），看到整轮结束信号就主动结束本次运行
+  end_on_finish: true
+  # 有任务失败时本次运行判失败
+  fail_on_task_error: true
+  # 一直等不到「完成后操作」时的兜底等待
+  end_grace_seconds: 30
+
+# ---------------------------------------------------------------------------
+# 规则表
+#   level:  fatal（环境级，整轮无效）/ task（单个任务失败）/ ignore（噪音，不算错）
+#   action: stop_chain（终止整条链）/ stop_task（跳过当前任务）/ continue（放行）
+#   hits:   该规则在 4 份 gui.log（5,080 条记录）里的实测命中数，按记录计
+# ---------------------------------------------------------------------------
+rules:
+  # ===== fatal：环境或调度已经坏了，再跑下去每个任务都会失败 =====
+  - id: env.device-connect
+    name: 设备连接失败
+    level: fatal
+    action: stop_chain
+    match: '设备连接失败'
+    hits: 20
+    hint: >-
+      控制器连不上（多为需要管理员权限）。实测 8 次 ERROR 级，另 9 次是
+      notice.py 把同一次失败抄送成通知的 DEBUG 行、1 次是渲染进界面日志的 INFO 行。
+      命中后本轮每个任务都会同样失败，重试没有意义。
+
+  - id: env.admin-required
+    name: 控制器需要管理员权限
+    level: fatal
+    action: stop_chain
+    match: '此控制器需要管理员权限运行'
+    hits: 41
+    hint: >-
+      Win32 控制器拿不到高完整性级别，重试多少次都一样。运行器内置了这条致命
+      模式，这里再写一遍是为了让它在试跑里可见（实测 21 次 ERROR + 14 次 DEBUG
+      通知抄送 + 6 次 INFO 渲染行）。要以管理员身份启动链运行器才能根治。
+
+  - id: env.window-missing
+    name: 启动后找不到游戏窗口
+    level: fatal
+    action: stop_chain
+    match: '启动程序后未找到与配置匹配的 Win32 窗口'
+    hits: 1
+    hint: >-
+      游戏没起来或窗口标题/类名对不上，后面所有任务都会空转。
+      同目录的「Win32 窗口列表均未满足…」「所有 Win32 窗口信息:」是它的排查输出，
+      已被 noise.windows 排掉，不会重复登记。
+
+  - id: env.ipc-run
+    name: 运行请求被拒（配置 id 不存在）
+    level: fatal
+    action: stop_chain
+    match: 'IPC failed .*command=run'
+    hits: 1
+    hint: >-
+      --config-id 指向的配置不存在或读不了，MAA 什么都不跑。
+      续跑适配器把这条当作自检失败（判配置错误），规则层再登记一次便于在报告里看到。
+      注意 switch_config 的失败是续跑自己的噪音，见 noise.resume-copy。
+
+  - id: env.config-load
+    name: 配置文件读取失败
+    level: fatal
+    action: stop_chain
+    match: 'ConfigLoadError|无法读取配置文件'
+    hits: 2
+    hint: >-
+      实测出现在「副本配置被删掉之后又去切配置」的那次：ConfigLoadError 后面跟着
+      FileNotFoundError 的 traceback 续行。配置读不了，整轮无从谈起。
+
+  - id: env.device-lost
+    name: 截图失联（游戏窗口丢失）
+    level: fatal
+    action: stop_chain
+    match: '(?:controller screencap failed|failed to screencap|GetDC failed)'
+    hits: 0
+    hint: >-
+      唯一一条**框架排版**也能在运行时命中的规则：MFW 只把框架的 ERR 级转发到
+      stdout，12 段运行里共 27 行，全是这三行（GetDC failed / failed to screencap /
+      controller screencap failed）成组出现。
+      实测 3 次全部发生在整轮结束、游戏被关闭的瞬间（05:36:00、05:45:10、05:38:15，
+      紧邻「所有任务都已完成」），属收尾噪音；配合 action=report 只登记不终止，
+      且整轮只登记一次。运行中途真的掉窗口时，gui 侧会打
+      「[Monitor] 监控循环中检测到控制器断开」与「设备连接失败」，那两条才是判据。
+      gui.log 里没有这三行，所以试跑命中数为 0 属正常。
+
+  - id: flow.aborted
+    name: 任务流程异常中止
+    level: fatal
+    action: stop_chain
+    match: '任务流程执行异常|TaskFlowExecutionError'
+    hits: 16
+    hint: >-
+      任务流已经抛异常，脚本只会挂在 GUI 上等。按记录计 16 条（行级 24 行）：8 次
+      「任务流程执行异常」的 ERROR 抬头，加 8 次 traceback 里那句
+      `app.core.runner.task_flow.TaskFlowExecutionError: …`（每次 2 行，一行异常、一行
+      raise 处）。运行器内置了 TaskFlowExecutionError，这里合并进来便于试跑时一次看清。
+
+  - id: flow.runtime-failed
+    name: 运行时报错退出
+    level: fatal
+    action: stop_chain
+    match: 'Runtime \S+ failed'
+    hits: 8
+    hint: >-
+      MaaFW 的某个 runtime（控制器/资源）启动或执行失败，id 是配置 id。
+      实测与「设备连接失败」成组出现（12-10 09:49 那次），单看这条也能判整轮无效。
+
+  # ===== task：单个任务失败，跳过它继续下一个 =====
+  - id: task.failed
+    name: 任务执行失败
+    level: task
+    action: stop_task
+    match: "任务 '.*?' 执行失败"
+    hits: 4
+    hint: >-
+      主判据：gui.log 的 ERROR 行，带任务名（日常奖励领取-第一次 ×3、家园远征派遣 ×1）。
+      续跑适配器也用这一行判定任务失败，两边口径一致。
+
+  - id: task.failed-rendered
+    name: 任务失败（界面渲染行）
+    level: task
+    action: stop_task
+    match: '\[ERROR\] 任务失败: '
+    hits: 4
+    hint: >-
+      MFW 把同一次失败渲染进界面日志的那一行（[INFO] 级别），带的是 entry 名
+      （任务奖励领取-任务开始层）而不是任务名，与上一条互补。
+
+  # ===== ignore：高频噪音，不算错，也必须从打转统计里排掉 =====
+  - id: noise.logimage
+    name: 截图帧日志
+    level: ignore
+    action: continue
+    match: '\[LogImage\] Got frame:'
+    hits: 205
+    hint: >-
+      不加过滤时 3 分钟窗口最高 39 次，是这条流的头号刷屏来源，必须排掉。
+
+  - id: noise.callback
+    name: 线程池回调流水
+    level: ignore
+    action: continue
+    match: 'Invoking callback|Submitting callback|got callback|Setting Future result:|Starting \(proactor:'
+    hits: 556
+    hint: >-
+      线程池提交/取回回调的调试行，正常运行时 3 分钟内可重复 20 次以上。
+      注意 `Setting Future result:` 后面常常跟着整块截图数组的续行（见 noise.array-dump），
+      只忽略抬头是不够的。
+
+  - id: noise.i18n
+    name: 缺翻译文件
+    level: ignore
+    action: continue
+    match: '未找到语言 .* 的翻译文件配置'
+    hits: 128
+    hint: >-
+      WARNING 级，但只是界面没找到 zh_cn 的翻译配置，与任务无关。
+      只忽略 DEBUG 时它是窗口内重复最多的行（23 次），必须排掉。
+
+  - id: noise.agent
+    name: 内置 agent 启动告警
+    level: ignore
+    action: continue
+    match: 'agent\.child_args 未解析到有效启动脚本|embedded agent 日志桥接未挂载任何 logger'
+    hits: 34
+    hint: 每次启动固定打两条 WARNING（各 17 次），不影响任务。
+
+  - id: noise.notify
+    name: 钉钉通知流水
+    level: ignore
+    action: continue
+    match: 'dingtalk发送通知|DingTalk 发送成功|显示 InfoBar 提示：DingTalk|跳过通知 WHEN_TASK_SUCCESS'
+    hits: 306
+    hint: >-
+      通知发送与「跳过通知」提示，正常运行 3 分钟内可重复 10 次。
+      实测不会吞掉任何 ERROR/WARNING 行。
+
+  - id: noise.startup
+    name: 启动与更新横幅
+    level: ignore
+    action: continue
+    match: '={10,}|开始更新流程|当前版本: v|资源ID: |GitHub URL:|本地更新元数据不存在|加载密钥文件成功|加载配置文件: |interface 配置翻译完成|设置CPU推理|注册全局快捷键：|以仅检查模式运行更新器'
+    hits: 560
+    hint: >-
+      每次启动固定刷一遍的横幅与更新检查行。实测不会吞掉任何 ERROR/WARNING 行。
+
+  - id: noise.windows
+    name: 窗口枚举排查输出
+    level: ignore
+    action: continue
+    match: 'Win32 窗口列表均未满足与配置匹配的条件|所有 Win32 窗口信息:'
+    hits: 88
+    hint: >-
+      找窗口时每秒重试一次并把全部窗口信息打出来，正常运行 3 分钟内可重复 14 次。
+      真正判死的是 env.window-missing 那条，不受这里影响。
+
+  - id: noise.threads
+    name: 线程回收流水
+    level: ignore
+    action: continue
+    match: 'Waiting for thread #?\d+ to stop|Thread #?\d+ stopped'
+    hits: 40
+    hint: >-
+      退出时逐个等线程停，DEBUG 级，3 分钟窗口内实测 20 次。
+      线程号前面带一个 #（`Waiting for thread #1 to stop...`），正则要带上。
+
+  - id: noise.array-dump
+    name: 截图数组转储续行
+    level: ignore
+    action: continue
+    match: '\[\s*\d{1,3}\s+\d{1,3}\s+\d{1,3}\s*\]'
+    hits: 11
+    hint: >-
+      `Setting Future result: [[[189 133  74]` 后面跟的整块像素数组，一行一个三元组，
+      归一化后全是同一行。行级实测 396 行（按记录计 11 条，因为整块数组属于同一条
+      DEBUG 记录），3 分钟窗口内最高 24 次 —— 不排掉的话，一次截图自检就能把 stall
+      顶到阈值附近。
+      不锚定行首：运行时喂进来的是整行原文，续行前面带缩进空格。
+
+  - id: noise.launch-wait
+    name: 等待程序启动进度
+    level: ignore
+    action: continue
+    match: '等待程序启动中'
+    hits: 20
+    hint: >-
+      找窗口期间每秒一行（`[INFO] 等待程序启动中...30 秒`），归一化后是同一行；
+      行级实测 27 行。一次启动最多连打 8 行（30/25/…/5 秒）后 MAA 自己放弃并打出
+      「启动程序后未找到与配置匹配的 Win32 窗口」（env.window-missing），
+      那条才是判据；把进度行留给 stall 只会在启动慢的机器上误杀。
+
+  - id: noise.resume-copy
+    name: 续跑副本的切换噪音
+    level: ignore
+    action: continue
+    match: 'IPC failed .*command=switch_config|Config disappeared before switch'
+    hits: 2
+    hint: >-
+      续跑适配器自己切副本配置时的预期噪音（命令是 switch_config，不是 run），
+      适配器内部已单独判定。真正的运行请求失败见 env.ipc-run。
+      注意这条会吞掉 ERROR 级的 switch_config 行：若同一轮里跟着
+      ConfigLoadError 的 traceback，那条续行不受影响，仍会被 env.config-load 登记。
+
+# ============================================================================
+# 验证（2026-12-12，只读：未启动游戏、未改工具配置）
+#
+# 1. 试跑：界面「日志规则」页选本文件 + 日志目录 D:\Games\Tools\Maa_bbb\debug，
+#    或 python -c "from script_chainer.services import log_rules;
+#    print(log_rules.probe('maa', r'D:\Games\Tools\Maa_bbb\debug'))"
+#    结果：格式=maa 文件=4 记录=5,080（INFO 2,607 / DEBUG 2,264 / WARNING 171 /
+#    ERROR 38），fatal 7 条 + task 2 条 + ignore 11 条命中；declared 与实测逐条相等，
+#    仅 env.device-lost 为 0（见上）；flow.aborted 的行级 24 行合并成 16 条记录。
+# 2. 运行时口径：把运行器日志里 MAA 段的 `[脚本] ` 行抠出来（12 段共 4,326 行），
+#    用 log_rules.runtime_rules('maa') 构造 LogRuleMonitor 逐行 feed（与
+#    script_runner._make_stdout_callback 同一条路径），核对首次命中与窗口内最大重复：
+#      - stall 全局最大重复 8（阈值 40）→ 不会误判；没有任何 ignore 规则吞掉错误行；
+#      - 致命运行（管理员权限 / 设备连接失败 / 找不到窗口）命中后 1.2~1.5 秒结束，
+#        15 秒宽限同样登记不上，但那种情况进程已退出，由运行器的退出码与
+#        resume_maa 自检负责判定；任务级失败命中后还跑 6~26 分钟，登记正常。
+# 3. env.device-lost 只能这样验：gui.log 里没有框架 ERR 行，试跑必然 0 命中，
+#    运行器流的 12 段里命中 27 行（3 组三连，全部紧贴整轮结束）。
+# 4. 回归：tests/test_log_rules.py::ProbeMaaGuiTest（含 gui 排版解析、stall 忽略噪音、
+#    数组续行不顶阈值）。
+# ============================================================================

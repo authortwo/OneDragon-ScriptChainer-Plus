@@ -38,6 +38,12 @@ def _od(clock: str, level: str, message: str, source: str = 'operation.py') -> s
     return f'[{clock}] [{source} 451] [{level}]: {message}\n'
 
 
+def _gui(clock: str, level: str, message: str, source: str = 'task_flow.py',
+         line: int = 1211, func: str = 'run_tasks_flow') -> str:
+    """拼一条 MFW 界面日志（运行器实际看到的 stdout 排版）。"""
+    return f'[2026-12-12 {clock}][{level}][{source}][L{line}][{func}] | {message}\n'
+
+
 APP_BOUND = '指令[ 执行应用组 one_dragon ] 节点 执行应用 -> 执行应用 返回状态 {}'
 
 
@@ -219,6 +225,80 @@ class ProbeMaaTest(unittest.TestCase):
 
         self.assertEqual(result['files'], 1)
         self.assertEqual(result['records'], 63)
+        self.assertFalse(result['stall']['triggered'])
+
+
+class ProbeMaaGuiTest(unittest.TestCase):
+    """MFW 界面日志排版（mab.exe 的 stdout / debug/gui.log）与 maa 规则集。"""
+
+    def test_runtime_profile(self):
+        profile = log_rules.get_profile('maa')
+        self.assertEqual(profile['id'], 'maa')
+        self.assertEqual(profile['levels'], {'fatal': 8, 'task': 2, 'ignore': 11})
+        self.assertEqual(profile['probe']['include'], ['gui.log*'])
+        self.assertEqual(profile['fail_fast']['action'], 'report')
+        # 节点级事件只写进 maafw.log、不进 stdout，loop 只能关掉
+        self.assertFalse(profile['loop']['enabled'])
+
+    def test_runtime_rules_carry_resume(self):
+        runtime = log_rules.runtime_rules('maa')
+        resume = runtime['resume']
+        self.assertEqual(resume['adapter'], 'maa_direct_run')
+        self.assertEqual(resume['configs_dir'], 'config/configs')
+        self.assertEqual(resume['gui_log'], 'debug/gui.log')
+        self.assertIn('PreTask', resume['framework_tasks'])
+        self.assertEqual(resume['never_skip'], ['*启动*', '*退出*'])
+        self.assertTrue(resume['end_on_finish'])
+        self.assertTrue(runtime['fail_fast']['enabled'])
+        # 噪音靠 ignore 规则排掉，这条流没有三字母级别标记，ignore_levels 必须是空的
+        self.assertTrue(runtime['stall']['ignore_pattern'])
+        self.assertEqual(runtime['stall']['ignore_levels'], [])
+
+    def test_parse_gui_records_keep_whole_line(self):
+        text = (_gui('05:30:20,088', 'INFO',
+                     "任务 '日常奖励领取-第一次' 的执行信息: {'entry': '任务奖励领取-任务开始层'}")
+                + _gui('05:32:04,084', 'ERROR', "任务 '日常奖励领取-第一次' 执行失败")
+                + 'Traceback (most recent call last):\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'gui.log').write_text(text, encoding='utf-8')
+            result = log_rules.probe('maa', tmp)
+
+        self.assertEqual(result['log_format'], 'maa')
+        self.assertEqual(result['records'], 2)
+        self.assertEqual(result['level_counts'], {'INFO': 1, 'ERROR': 1})
+        hits = {item['id']: item['hits'] for item in result['rules']}
+        self.assertEqual(hits['task.failed'], 1)
+        # 样例保留整行原文：运行时喂给 LogRuleMonitor 的就是这一行
+        sample = next(item for item in result['rules'] if item['id'] == 'task.failed')['samples'][0]
+        self.assertIn('[ERROR][task_flow.py][L1211][run_tasks_flow]', sample['text'])
+        self.assertEqual(sample['level'], 'ERROR')
+
+    def test_stall_counts_gui_lines_and_skips_noise(self):
+        noisy = ''.join(
+            _gui(f'05:00:{index:02d},000', 'DEBUG',
+                 '[LogImage] Got frame: 1280x720, ndim=3, dtype=uint8',
+                 source='logoutput_widget.py', line=804, func='_try_capture_cached_image_bytes')
+            for index in range(60))
+        repeated = ''.join(_gui(f'05:01:{index:02d},000', 'INFO', '同一行卡住不动')
+                           for index in range(45))
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'gui.log').write_text(noisy + repeated, encoding='utf-8')
+            result = log_rules.probe('maa', tmp)
+
+        # 60 条截图帧被 ignore 规则排掉，只剩那 45 行重复（阈值 40）
+        self.assertTrue(result['stall']['triggered'])
+        self.assertGreaterEqual(result['stall']['max_repeats'], 40)
+        self.assertIn('同一行卡住不动', result['stall']['key'])
+
+    def test_array_dump_rows_do_not_trip_stall(self):
+        """截图数组续行归一化后全是同一行，必须被 ignore 规则排掉。"""
+        rows = ''.join(f'  [{180 + index % 20} 133  74]\n' for index in range(80))
+        text = (_gui('05:00:01,000', 'DEBUG', 'Setting Future result: [[[189 133  74]')
+                + rows)
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'gui.log').write_text(text, encoding='utf-8')
+            result = log_rules.probe('maa', tmp)
+
         self.assertFalse(result['stall']['triggered'])
 
 
