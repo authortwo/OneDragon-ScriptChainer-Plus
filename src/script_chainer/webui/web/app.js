@@ -1049,8 +1049,8 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
         <${Field} label="探针绝对静默上限（秒）" hint="stdout 持续静默超过该时长即判卡死，无论探针是否仍在写（防止识别失败循环刷日志被无限放过）">
           <input class="input" type="number" value=${script.activity_probe_max_silence_seconds ?? 1800} onInput=${(e) => onChange({ activity_probe_max_silence_seconds: Number(e.target.value) })} />
         <//>
-        <${Field} label="原地循环节点名正则" hint="从推进标志日志行提取节点名的正则，需带一个捕获组，如 \"name\":\"([^\"]+)\"。留空不检测假活跃">
-          <input class="input mono" type="text" placeholder="\"name\":\"([^\"]+)\"" value=${script.activity_probe_loop_node_pattern || ''} onInput=${(e) => onChange({ activity_probe_loop_node_pattern: e.target.value.trim() })} />
+        <${Field} label="原地循环节点名正则" hint=${'从推进标志日志行提取节点名的正则，需带一个捕获组，如 "name":"([^"]+)"。留空不检测假活跃'}>
+          <input class="input mono" type="text" placeholder=${'"name":"([^"]+)"'} value=${script.activity_probe_loop_node_pattern || ''} onInput=${(e) => onChange({ activity_probe_loop_node_pattern: e.target.value.trim() })} />
         <//>
         <${Field} label="原地循环检测窗口（秒）" hint="窗口内只在少数几个节点反复推进即判假活跃">
           <input class="input" type="number" value=${script.activity_probe_loop_window_seconds ?? 120} onInput=${(e) => onChange({ activity_probe_loop_window_seconds: Number(e.target.value) })} />
