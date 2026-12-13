@@ -3083,125 +3083,30 @@ function useAIState(key, initial) {
   return [value, set];
 }
 
-function AIPage({ notify }) {
+/* AI 设置跨页面共用：分析页与设置页读写同一份 AI_PAGE_CACHE.settings，
+   在一页改完保存后另一页能立刻看到最新值。加载只做一次，用 AI_PAGE_LOADED 防重。 */
+async function ensureAISettingsLoaded(setSettings, notify) {
+  if (AI_PAGE_LOADED.settings) return;
+  try {
+    const payload = await api('/api/ai/settings');
+    setSettings(payload);
+    AI_PAGE_LOADED.settings = true;
+  } catch (e) {
+    notify(e.message, true);
+  }
+}
+
+/* AI 模型连接设置：从分析向导抽到设置页，状态仍存在共享缓存里。 */
+function AIModelSettingsCard({ notify }) {
   const [settings, setSettings] = useAIState('settings', null);
   const [keyInput, setKeyInput] = useAIState('keyInput', '');
-  const [profiles, setProfiles] = useAIState('profiles', []);
-  const [profileId, setProfileId] = useAIState('profileId', '');
-  const [logPath, setLogPath] = useAIState('logPath', '');
   const [saving, setSaving] = useAIState('saving', false);
   const [testing, setTesting] = useAIState('testing', false);
   const [testResult, setTestResult] = useAIState('testResult', null);
-  const [analyzing, setAnalyzing] = useAIState('analyzing', false);
-  const [result, setResult] = useAIState('result', null);
-  const [analyzeError, setAnalyzeError] = useAIState('analyzeError', '');
-  const [selected, setSelected] = useAIState('selected', {});
-  const [applying, setApplying] = useAIState('applying', false);
-  const [step, setStep] = useAIState('step', 1);
-  const [showRaw, setShowRaw] = useAIState('showRaw', false);
-  const [dryRunResult, setDryRunResult] = useAIState('dryRunResult', null);
-  const [dryRunning, setDryRunning] = useAIState('dryRunning', false);
-  const [dryRunError, setDryRunError] = useAIState('dryRunError', '');
-  // 规则集 resume 声明：与 AI 规则草案完全独立的两条写回路径
-  const [resumeDecl, setResumeDecl] = useAIState('resumeDecl', {});
-  const [resumeEdit, setResumeEdit] = useAIState('resumeEdit', {});
-  const [resumeLoadedFor, setResumeLoadedFor] = useAIState('resumeLoadedFor', '');
-  const [resumeSaving, setResumeSaving] = useAIState('resumeSaving', false);
 
-  useEffect(() => {
-    loadResumeAdapters();
-  }, []);
-
-  // 切换规则集时重新读取它的 resume 段；未读出来时保持编辑区为空，不沿用上一家的声明
-  useEffect(() => {
-    if (!profileId || resumeLoadedFor === profileId) return;
-    let cancelled = false;
-    // 适配器自述与声明一起就绪，组件一次渲染就能翻译适配器名和专属字段
-    Promise.resolve(loadResumeAdapters())
-      .then(() => api(`/api/resume-rules?profile_id=${encodeURIComponent(profileId)}`))
-      .then((payload) => {
-        if (cancelled) return;
-        const declaration = payload.resume || {};
-        setResumeDecl(declaration);
-        setResumeEdit({ ...declaration });
-        setResumeLoadedFor(profileId);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setResumeDecl({});
-        setResumeEdit({});
-        setResumeLoadedFor(profileId);
-      });
-    return () => { cancelled = true; };
-  }, [profileId, resumeLoadedFor]);
-
-  useEffect(() => {
-    (async () => {
-      if (!AI_PAGE_LOADED.settings) {
-        try {
-          const payload = await api('/api/ai/settings');
-          setSettings(payload);
-          AI_PAGE_LOADED.settings = true;
-        } catch (e) {
-          notify(e.message, true);
-        }
-      }
-      if (!AI_PAGE_LOADED.rules) {
-        try {
-          const payload = await api('/api/rules');
-          const list = payload.profiles || [];
-          setProfiles(list);
-          AI_PAGE_LOADED.rules = true;
-          const hit = list.find((item) => item.id === profileId);
-          if (!profileId || !hit) {
-            const first = list[0];
-            if (first) {
-              setProfileId(first.id);
-              const dir = (first.source || {}).log_dir;
-              if (dir) setLogPath(dir);
-            }
-          }
-        } catch (e) { /* 规则集读不到不影响模型设置 */ }
-      }
-    })();
-  }, []);
+  useEffect(() => { ensureAISettingsLoaded(setSettings, notify); }, []);
 
   const patch = (key, value) => setSettings((current) => ({ ...current, [key]: value }));
-
-  const saveResumeRules = async () => {
-    if (!profileId) { notify('先选择规则集', true); return; }
-    // 只提交真正改过的键；没渲染出来的 markers 等字段交给后端原样保留
-    const changes = {};
-    const keys = new Set([...Object.keys(resumeDecl), ...Object.keys(resumeEdit)]);
-    keys.forEach((key) => {
-      if (JSON.stringify(resumeDecl[key]) === JSON.stringify(resumeEdit[key])) return;
-      changes[key] = resumeEdit[key] === undefined ? null : resumeEdit[key];
-    });
-    if (!Object.keys(changes).length) { notify('续跑声明没有改动', true); return; }
-    setResumeSaving(true);
-    try {
-      const payload = await api('/api/resume-rules', {
-        method: 'POST',
-        body: JSON.stringify({ profile_id: profileId, changes }),
-      });
-      const declaration = payload.profile.resume || {};
-      setResumeDecl(declaration);
-      setResumeEdit({ ...declaration });
-      setProfiles(payload.profiles || profiles);
-      notify(`续跑声明已写回 ${profileId}（v${payload.profile.version}）。要在脚本里生效，还需到「日志规则」页点「应用到脚本」`);
-    } catch (error) {
-      notify(error.message, true);
-    } finally {
-      setResumeSaving(false);
-    }
-  };
-
-  const pickProfile = (id) => {
-    setProfileId(id);
-    const hit = profiles.find((item) => item.id === id);
-    const dir = hit && hit.source ? hit.source.log_dir : '';
-    if (dir) setLogPath(dir);
-  };
 
   const save = async () => {
     if (!settings) return;
@@ -3272,6 +3177,200 @@ function AIPage({ notify }) {
     } finally {
       setTesting(false);
     }
+  };
+
+  if (!settings) {
+    return html`<${Card} title="AI 模型接口" icon="bot" sub="OpenAI 兼容协议，云端与本地离线模型通用">
+      <div class="loading-block">加载 AI 设置…</div>
+    <//>`;
+  }
+
+  const modeOptions = settings.update_modes || [
+    { value: 'incremental', label: '增量补充' },
+    { value: 'rewrite', label: '整体重写' },
+  ];
+  const keyHint = settings.has_key
+    ? `已保存：${settings.masked_key}（密文存盘，界面不回显明文）`
+    : '尚未配置密钥；本地模型（Ollama 等）可填任意占位符';
+
+  return html`
+    <${Card} title="AI 模型接口" icon="bot" sub="OpenAI 兼容协议，云端与本地离线模型通用；保存后到「AI日志分析」页发起分析"
+      actions=${html`<div class="detail-actions">
+        <button class="btn" onClick=${testConn} disabled=${testing || saving}>
+          <${Icon} name="plug-zap" />${testing ? '测试中…' : '测试连接'}
+        </button>
+        <button class="btn btn-primary" onClick=${save} disabled=${saving}>
+          <${Icon} name="save" />${saving ? '保存中…' : '保存'}
+        </button>
+      </div>`}
+    >
+      <${ToggleRow}
+        title="启用 AI 分析"
+        desc="关闭后仅保留配置，分析按钮不可用"
+        on=${!!settings.enabled}
+        onChange=${(value) => patch('enabled', value)}
+      />
+      <div class="grid-2" style=${{ marginTop: '12px' }}>
+        <${Field} label="接口地址（Base URL）" hint="如 https://api.deepseek.com/v1、http://192.168.1.2:11434/v1">
+          <input class="input mono" value=${settings.base_url || ''} placeholder="https://api.deepseek.com/v1"
+            onInput=${(e) => patch('base_url', e.target.value)} />
+        <//>
+        <${Field} label="模型名" hint="如 deepseek-chat、qwen2.5:14b、llama3.1">
+          <input class="input mono" value=${settings.model || ''} placeholder="deepseek-chat"
+            onInput=${(e) => patch('model', e.target.value)} />
+        <//>
+      </div>
+      <${Field} label="API Key" hint=${keyHint}>
+        <div class="input-group">
+          <input class="input mono" type="password" value=${keyInput} placeholder="留空表示不修改已保存的密钥"
+            onInput=${(e) => setKeyInput(e.target.value)} />
+          <button class="btn" onClick=${clearKey} disabled=${saving || !settings.has_key}>清除</button>
+        </div>
+      <//>
+      <div class="grid-4">
+        <${Field} label="超时（秒）">
+          <input class="input" type="number" value=${settings.timeout_seconds} onInput=${(e) => patch('timeout_seconds', e.target.value)} />
+        <//>
+        <${Field} label="温度">
+          <input class="input" type="number" step="0.1" value=${settings.temperature} onInput=${(e) => patch('temperature', e.target.value)} />
+        <//>
+        <${Field} label="最大输出 token">
+          <input class="input" type="number" value=${settings.max_tokens} onInput=${(e) => patch('max_tokens', e.target.value)} />
+        <//>
+        <${Field} label="日志摘要上限（字符）">
+          <input class="input" type="number" value=${settings.max_sample_chars} onInput=${(e) => patch('max_sample_chars', e.target.value)} />
+        <//>
+      </div>
+      <${Field} label="更新策略" hint="增量补充只补缺失的失败模式；整体重写会重排整张规则表">
+        <select class="input" value=${settings.update_mode} onChange=${(e) => patch('update_mode', e.target.value)}>
+          ${modeOptions.map((item) => html`<option key=${item.value} value=${item.value}>${item.label}</option>`)}
+        </select>
+      <//>
+      <${ToggleRow}
+        title="校验 HTTPS 证书"
+        desc="内网自签证书的端点可关掉；公网端点建议保持开启"
+        on=${!!settings.verify_ssl}
+        onChange=${(value) => patch('verify_ssl', value)}
+      />
+      <${Field} label="领域补充说明（可选）" hint="告诉模型这台机器上什么是正常的，例如「推送成功是每个任务一条，不算错误」">
+        <textarea class="input" rows="3" value=${settings.prompt_extra || ''}
+          onInput=${(e) => patch('prompt_extra', e.target.value)}
+          placeholder="例如：体力不足、找不到已解锁的副本属于正常情况，不要判失败"></textarea>
+      <//>
+      ${testResult
+        ? html`<div class=${'test-result ' + (testResult.ok ? 'ok' : 'err')}>
+            <${Icon} name=${testResult.ok ? 'check-circle-2' : 'alert-circle'} size=${15} />
+            <div class="grow">${testResult.message}${testResult.reply ? ` · 回复：${testResult.reply}` : ''}</div>
+          </div>`
+        : null}
+    <//>
+  `;
+}
+
+function AIPage({ notify, gotoSettings }) {
+  const [settings, setSettings] = useAIState('settings', null);
+  const [profiles, setProfiles] = useAIState('profiles', []);
+  const [profileId, setProfileId] = useAIState('profileId', '');
+  const [logPath, setLogPath] = useAIState('logPath', '');
+  const [analyzing, setAnalyzing] = useAIState('analyzing', false);
+  const [result, setResult] = useAIState('result', null);
+  const [analyzeError, setAnalyzeError] = useAIState('analyzeError', '');
+  const [selected, setSelected] = useAIState('selected', {});
+  const [applying, setApplying] = useAIState('applying', false);
+  const [step, setStep] = useAIState('step', 1);
+  const [showRaw, setShowRaw] = useAIState('showRaw', false);
+  const [dryRunResult, setDryRunResult] = useAIState('dryRunResult', null);
+  const [dryRunning, setDryRunning] = useAIState('dryRunning', false);
+  const [dryRunError, setDryRunError] = useAIState('dryRunError', '');
+  // 规则集 resume 声明：与 AI 规则草案完全独立的两条写回路径
+  const [resumeDecl, setResumeDecl] = useAIState('resumeDecl', {});
+  const [resumeEdit, setResumeEdit] = useAIState('resumeEdit', {});
+  const [resumeLoadedFor, setResumeLoadedFor] = useAIState('resumeLoadedFor', '');
+  const [resumeSaving, setResumeSaving] = useAIState('resumeSaving', false);
+
+  useEffect(() => {
+    loadResumeAdapters();
+  }, []);
+
+  // 切换规则集时重新读取它的 resume 段；未读出来时保持编辑区为空，不沿用上一家的声明
+  useEffect(() => {
+    if (!profileId || resumeLoadedFor === profileId) return;
+    let cancelled = false;
+    // 适配器自述与声明一起就绪，组件一次渲染就能翻译适配器名和专属字段
+    Promise.resolve(loadResumeAdapters())
+      .then(() => api(`/api/resume-rules?profile_id=${encodeURIComponent(profileId)}`))
+      .then((payload) => {
+        if (cancelled) return;
+        const declaration = payload.resume || {};
+        setResumeDecl(declaration);
+        setResumeEdit({ ...declaration });
+        setResumeLoadedFor(profileId);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setResumeDecl({});
+        setResumeEdit({});
+        setResumeLoadedFor(profileId);
+      });
+    return () => { cancelled = true; };
+  }, [profileId, resumeLoadedFor]);
+
+  useEffect(() => {
+    (async () => {
+      await ensureAISettingsLoaded(setSettings, notify);
+      if (!AI_PAGE_LOADED.rules) {
+        try {
+          const payload = await api('/api/rules');
+          const list = payload.profiles || [];
+          setProfiles(list);
+          AI_PAGE_LOADED.rules = true;
+          const hit = list.find((item) => item.id === profileId);
+          if (!profileId || !hit) {
+            const first = list[0];
+            if (first) {
+              setProfileId(first.id);
+              const dir = (first.source || {}).log_dir;
+              if (dir) setLogPath(dir);
+            }
+          }
+        } catch (e) { /* 规则集读不到不影响模型设置 */ }
+      }
+    })();
+  }, []);
+
+  const saveResumeRules = async () => {
+    if (!profileId) { notify('先选择规则集', true); return; }
+    // 只提交真正改过的键；没渲染出来的 markers 等字段交给后端原样保留
+    const changes = {};
+    const keys = new Set([...Object.keys(resumeDecl), ...Object.keys(resumeEdit)]);
+    keys.forEach((key) => {
+      if (JSON.stringify(resumeDecl[key]) === JSON.stringify(resumeEdit[key])) return;
+      changes[key] = resumeEdit[key] === undefined ? null : resumeEdit[key];
+    });
+    if (!Object.keys(changes).length) { notify('续跑声明没有改动', true); return; }
+    setResumeSaving(true);
+    try {
+      const payload = await api('/api/resume-rules', {
+        method: 'POST',
+        body: JSON.stringify({ profile_id: profileId, changes }),
+      });
+      const declaration = payload.profile.resume || {};
+      setResumeDecl(declaration);
+      setResumeEdit({ ...declaration });
+      setProfiles(payload.profiles || profiles);
+      notify(`续跑声明已写回 ${profileId}（v${payload.profile.version}）。要在脚本里生效，还需到「日志规则」页点「应用到脚本」`);
+    } catch (error) {
+      notify(error.message, true);
+    } finally {
+      setResumeSaving(false);
+    }
+  };
+
+  const pickProfile = (id) => {
+    setProfileId(id);
+    const hit = profiles.find((item) => item.id === id);
+    const dir = hit && hit.source ? hit.source.log_dir : '';
+    if (dir) setLogPath(dir);
   };
 
   const analyze = async () => {
@@ -3428,70 +3527,22 @@ function AIPage({ notify }) {
         分析只产出草案，写入必须由你勾选确认
       </div>
       <div class="grow"></div>
-      <button class="btn" onClick=${testConn} disabled=${testing || saving}>
-        <${Icon} name="plug-zap" />${testing ? '测试中…' : '测试连接'}
-      </button>
-      <button class="btn btn-primary" onClick=${save} disabled=${saving}>
-        <${Icon} name="save" />${saving ? '保存中…' : '保存'}
+      <button class="btn" onClick=${() => gotoSettings && gotoSettings()} title="模型接口、更新策略等设置已移到设置页">
+        <${Icon} name="settings" />模型设置
       </button>
     </div>
 
-    <${Card} title="模型接口" icon="bot" sub="OpenAI 兼容协议，云端与本地离线模型通用">
-      <${ToggleRow}
-        title="启用 AI 分析"
-        desc="关闭后仅保留配置，分析按钮不可用"
-        on=${!!settings.enabled}
-        onChange=${(value) => patch('enabled', value)}
-      />
-      <div class="grid-2" style=${{ marginTop: '12px' }}>
-        <${Field} label="接口地址（Base URL）" hint="如 https://api.deepseek.com/v1、http://192.168.1.2:11434/v1">
-          <input class="input mono" value=${settings.base_url || ''} placeholder="https://api.deepseek.com/v1"
-            onInput=${(e) => patch('base_url', e.target.value)} />
-        <//>
-        <${Field} label="模型名" hint="如 deepseek-chat、qwen2.5:14b、llama3.1">
-          <input class="input mono" value=${settings.model || ''} placeholder="deepseek-chat"
-            onInput=${(e) => patch('model', e.target.value)} />
-        <//>
+    <div class=${'notice ' + (settings.enabled ? 'hint' : 'danger')} style=${{ marginBottom: '12px' }}>
+      <${Icon} name="bot" size=${15} />
+      <div class="grow">
+        ${settings.enabled
+          ? html`模型已就绪：<span class="mono">${settings.model || '未填模型名'}</span> · 更新策略 ${(modeOptions.find((item) => item.value === settings.update_mode) || {}).label || settings.update_mode}。要改接口、密钥或策略，请到「设置」页。`
+          : html`AI 分析未启用。请到「设置」页配置模型接口并打开「启用 AI 分析」后再来这里分析。`}
       </div>
-      <${Field} label="API Key" hint=${keyHint}>
-        <div class="input-group">
-          <input class="input mono" type="password" value=${keyInput} placeholder="留空表示不修改已保存的密钥"
-            onInput=${(e) => setKeyInput(e.target.value)} />
-          <button class="btn" onClick=${clearKey} disabled=${saving || !settings.has_key}>清除</button>
-        </div>
-      <//>
-      <div class="grid-4">
-        <${Field} label="超时（秒）">
-          <input class="input" type="number" value=${settings.timeout_seconds} onInput=${(e) => patch('timeout_seconds', e.target.value)} />
-        <//>
-        <${Field} label="温度">
-          <input class="input" type="number" step="0.1" value=${settings.temperature} onInput=${(e) => patch('temperature', e.target.value)} />
-        <//>
-        <${Field} label="最大输出 token">
-          <input class="input" type="number" value=${settings.max_tokens} onInput=${(e) => patch('max_tokens', e.target.value)} />
-        <//>
-        <${Field} label="日志摘要上限（字符）">
-          <input class="input" type="number" value=${settings.max_sample_chars} onInput=${(e) => patch('max_sample_chars', e.target.value)} />
-        <//>
-      </div>
-      <${ToggleRow}
-        title="校验 HTTPS 证书"
-        desc="内网自签证书的端点可关掉；公网端点建议保持开启"
-        on=${!!settings.verify_ssl}
-        onChange=${(value) => patch('verify_ssl', value)}
-      />
-      <${Field} label="领域补充说明（可选）" hint="告诉模型这台机器上什么是正常的，例如「推送成功是每个任务一条，不算错误」">
-        <textarea class="input" rows="3" value=${settings.prompt_extra || ''}
-          onInput=${(e) => patch('prompt_extra', e.target.value)}
-          placeholder="例如：体力不足、找不到已解锁的副本属于正常情况，不要判失败"></textarea>
-      <//>
-      ${testResult
-        ? html`<div class=${'test-result ' + (testResult.ok ? 'ok' : 'err')}>
-            <${Icon} name=${testResult.ok ? 'check-circle-2' : 'alert-circle'} size=${15} />
-            <div class="grow">${testResult.message}${testResult.reply ? ` · 回复：${testResult.reply}` : ''}</div>
-          </div>`
+      ${gotoSettings
+        ? html`<button class="btn btn-sm" onClick=${() => gotoSettings()}>去设置</button>`
         : null}
-    <//>
+    </div>
 
     <${Card} title="分析日志生成规则" icon="sparkles" sub="读日志样本 → 产出草案 → 在真实日志上试跑校验">
       <div class="grid-2">
@@ -3500,10 +3551,8 @@ function AIPage({ notify }) {
             ${profiles.map((item) => html`<option key=${item.id} value=${item.id}>${item.name}</option>`)}
           </select>
         <//>
-        <${Field} label="更新策略" hint="增量补充只补缺失的失败模式；整体重写会重排整张规则表">
-          <select class="input" value=${settings.update_mode} onChange=${(e) => patch('update_mode', e.target.value)}>
-            ${modeOptions.map((item) => html`<option key=${item.value} value=${item.value}>${item.label}</option>`)}
-          </select>
+        <${Field} label="更新策略" hint="在「设置」页的 AI 模型接口里修改">
+          <input class="input" value=${(modeOptions.find((item) => item.value === settings.update_mode) || {}).label || settings.update_mode || ''} disabled />
         <//>
       </div>
       <${PathInput}
@@ -3520,7 +3569,7 @@ function AIPage({ notify }) {
           <${Icon} name="play" />${analyzing ? '分析中…（本地推理模型可能要几分钟）' : '开始分析'}
         </button>
         <span class="small" style=${{ color: 'var(--t3)' }}>
-          ${settings.enabled ? '分析会消耗一次模型调用，日志越长花费越高' : '先在右上角启用 AI 分析'}
+          ${settings.enabled ? '分析会消耗一次模型调用，日志越长花费越高' : '请到「设置」页启用 AI 分析'}
         </span>
       </div>
       ${analyzeError
@@ -3855,6 +3904,8 @@ function SettingsPage({ data, refresh, notify }) {
   };
 
   return html`<div class="page">
+    <${AIModelSettingsCard} notify=${notify} />
+
     <${Card}
       title="下载源"
       sub="影响代码同步与资源更新使用的优先来源"
@@ -4019,7 +4070,7 @@ function App() {
     report: html`<${ReportPage} data=${data} refresh=${refresh} notify=${notify} />`,
     notify: html`<${NotifyPage} data=${data} refresh=${refresh} notify=${notify} />`,
     rules: html`<${RulesPage} data=${data} refresh=${refresh} notify=${notify} />`,
-    ai: html`<${AIPage} notify=${notify} />`,
+    ai: html`<${AIPage} notify=${notify} gotoSettings=${() => setPage('settings')} />`,
     settings: html`<${SettingsPage} data=${data} refresh=${refresh} notify=${notify} />`,
   }[page];
 
