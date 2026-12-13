@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from script_chainer.services import update_installer
@@ -235,6 +236,125 @@ class UpdateExitTest(unittest.TestCase):
             server._schedule_exit_after_update(done.set, delay=0.01)
             self.assertTrue(done.wait(3))
         self.assertFalse(fake_exit.called)
+
+
+class UpdateProgressTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # 每个用例前重置进度状态，避免互相污染
+        server._reset_update_progress('v0.0.0')
+        self.addCleanup(lambda: server._set_update_progress(active=False, phase='idle'))
+
+    def _progress_endpoint(self):
+        app = server.create_app()
+        return next(
+            route.endpoint for route in app.routes
+            if getattr(route, 'path', '') == '/api/update/progress'
+        )
+
+    def test_reset_sets_active_and_target(self) -> None:
+        snapshot = server._update_progress_snapshot()
+        self.assertTrue(snapshot['active'])
+        self.assertEqual(snapshot['phase'], 'preparing')
+        self.assertEqual(snapshot['target'], 'v0.0.0')
+        self.assertEqual(snapshot['percent'], 0)
+
+    def test_callback_maps_progress_fields(self) -> None:
+        progress = SimpleNamespace(
+            phase='downloading', progress=0.456, downloaded_bytes=45,
+            total_bytes=100, bytes_per_second=1024, message='正在下载', source_id='github',
+        )
+        server._apply_progress_callback(progress)
+        snapshot = server._update_progress_snapshot()
+        self.assertEqual(snapshot['phase'], 'downloading')
+        self.assertEqual(snapshot['percent'], 45.6)
+        self.assertEqual(snapshot['downloaded_bytes'], 45)
+        self.assertEqual(snapshot['total_bytes'], 100)
+        self.assertEqual(snapshot['bytes_per_second'], 1024)
+        self.assertEqual(snapshot['source_id'], 'github')
+
+    def test_callback_preserves_source_id_when_absent(self) -> None:
+        # HttpDownloadProgress 没有 source_id 字段，不能抛异常
+        progress = SimpleNamespace(
+            phase='downloading', progress=0.5, downloaded_bytes=1,
+            total_bytes=2, bytes_per_second=10, message='x',
+        )
+        server._apply_progress_callback(progress)
+        self.assertEqual(server._update_progress_snapshot()['source_id'], '')
+
+    def test_snapshot_is_copy(self) -> None:
+        snapshot = server._update_progress_snapshot()
+        snapshot['percent'] = 999
+        self.assertNotEqual(server._update_progress_snapshot()['percent'], 999)
+
+    def test_endpoint_returns_snapshot(self) -> None:
+        server._set_update_progress(phase='downloading', percent=42)
+        payload = self._progress_endpoint()()
+        self.assertEqual(payload['phase'], 'downloading')
+        self.assertEqual(payload['percent'], 42)
+
+    def test_apply_update_pushes_progress_to_terminal(self) -> None:
+        # 下载器在下载过程中回调进度，_apply_update 应把它暴露到状态里
+        seen = []
+
+        def fake_download(**kwargs):
+            callback = kwargs.get('status_callback')
+            callback(SimpleNamespace(
+                phase='downloading', progress=0.5, downloaded_bytes=50,
+                total_bytes=100, bytes_per_second=2048, message='x', source_id='github',
+            ))
+            seen.append(server._update_progress_snapshot()['percent'])
+            return True
+
+        class _Spec:
+            before_download = None
+            after_download = staticmethod(lambda ok: None)
+            source_order = ['github']
+            downloader_factory = staticmethod(lambda: mock.Mock(download=fake_download))
+
+        class _Service:
+            def __init__(self, ctx) -> None:
+                pass
+
+            def build_download_spec(self, tag: str):
+                return _Spec()
+
+        with mock.patch.object(server.os_utils, 'run_in_exe', return_value=True), \
+                mock.patch.object(server, '_schedule_exit_after_update'), \
+                mock.patch('script_chainer.context.script_chainer_context.ScriptChainerContext'), \
+                mock.patch('script_chainer.services.github_update_service.GithubUpdateService', _Service):
+            server._apply_update('v9.9.9')
+
+        self.assertEqual(seen, [50.0])
+        final = server._update_progress_snapshot()
+        self.assertEqual(final['phase'], 'done')
+        self.assertEqual(final['percent'], 100)
+        self.assertEqual(final['target'], 'v9.9.9')
+
+    def test_apply_update_marks_failed_on_download_error(self) -> None:
+        class _Spec:
+            before_download = None
+            after_download = None
+            source_order = ['github']
+            downloader_factory = staticmethod(
+                lambda: mock.Mock(download=mock.Mock(side_effect=OSError('断网')))
+            )
+
+        class _Service:
+            def __init__(self, ctx) -> None:
+                pass
+
+            def build_download_spec(self, tag: str):
+                return _Spec()
+
+        with mock.patch.object(server.os_utils, 'run_in_exe', return_value=True), \
+                mock.patch('script_chainer.context.script_chainer_context.ScriptChainerContext'), \
+                mock.patch('script_chainer.services.github_update_service.GithubUpdateService', _Service):
+            with self.assertRaises(OSError):
+                server._apply_update('v9.9.9')
+
+        snapshot = server._update_progress_snapshot()
+        self.assertFalse(snapshot['active'])
+        self.assertEqual(snapshot['phase'], 'failed')
 
 
 class DaemonFlagTest(unittest.TestCase):

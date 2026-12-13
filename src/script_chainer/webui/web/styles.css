@@ -1073,3 +1073,25 @@ select.input option { background: var(--panel); color: var(--t1); }
 .tag-risk { color: var(--fail); border-color: rgba(255, 122, 122, .3); background: rgba(255, 122, 122, .1); }
 .tag-miss { color: var(--cfg); border-color: rgba(245, 189, 99, .3); background: rgba(245, 189, 99, .1); }
 .tag-pass, .tag-risk, .tag-miss { display: inline-flex; align-items: center; gap: 4px; }
+
+/* 更新下载进度条 */
+.up-progress { display: flex; flex-direction: column; gap: 6px; }
+.up-progress-head { display: flex; align-items: center; justify-content: space-between; color: var(--t2); }
+.up-progress-head .mono { color: var(--t1); font-weight: 600; }
+.up-progress-track {
+  position: relative; height: 8px; border-radius: 999px; overflow: hidden;
+  background: var(--acc-fill); border: 1px solid var(--acc-line);
+}
+.up-progress-fill {
+  height: 100%; border-radius: 999px; background: var(--acc);
+  transition: width .3s ease;
+}
+.up-indeterminate .up-progress-fill {
+  width: 35% !important;
+  animation: up-slide 1.1s ease-in-out infinite;
+}
+.up-progress-meta { color: var(--t3); }
+@keyframes up-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}

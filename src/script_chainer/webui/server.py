@@ -849,6 +849,66 @@ def _stop_launched() -> dict:
 
 
 # ----------------------------------------------------------------------
+# 更新下载进度
+# ----------------------------------------------------------------------
+
+# 下载在 /api/update/apply 请求线程内同步进行，进度查询走另一线程，加锁保护。
+_UPDATE_PROGRESS_LOCK = threading.Lock()
+_UPDATE_PROGRESS: dict[str, Any] = {
+    'active': False,
+    'phase': 'idle',
+    'percent': 0,
+    'downloaded_bytes': 0,
+    'total_bytes': 0,
+    'bytes_per_second': 0,
+    'message': '',
+    'source_id': '',
+    'target': '',
+}
+
+
+def _reset_update_progress(target: str = '') -> None:
+    """开始一次更新：重置进度状态。"""
+    with _UPDATE_PROGRESS_LOCK:
+        _UPDATE_PROGRESS.update({
+            'active': True,
+            'phase': 'preparing',
+            'percent': 0,
+            'downloaded_bytes': 0,
+            'total_bytes': 0,
+            'bytes_per_second': 0,
+            'message': '正在准备更新…',
+            'source_id': '',
+            'target': target,
+        })
+
+
+def _set_update_progress(**changes: Any) -> None:
+    """局部更新进度字段。"""
+    with _UPDATE_PROGRESS_LOCK:
+        _UPDATE_PROGRESS.update(changes)
+
+
+def _update_progress_snapshot() -> dict[str, Any]:
+    """返回进度快照（副本，避免调用方改到共享状态）。"""
+    with _UPDATE_PROGRESS_LOCK:
+        return dict(_UPDATE_PROGRESS)
+
+
+def _apply_progress_callback(progress) -> None:
+    """把下载器的结构化进度映射到界面展示字段。"""
+    _set_update_progress(
+        phase=progress.phase,
+        percent=round(max(0.0, min(1.0, progress.progress)) * 100, 1),
+        downloaded_bytes=progress.downloaded_bytes,
+        total_bytes=progress.total_bytes,
+        bytes_per_second=progress.bytes_per_second,
+        message=progress.message or '',
+        source_id=getattr(progress, 'source_id', '') or '',
+    )
+
+
+# ----------------------------------------------------------------------
 # 应用
 # ----------------------------------------------------------------------
 
@@ -938,19 +998,29 @@ def _apply_update(target_tag: str, on_exit=None) -> dict:
     if spec.before_download is not None:
         spec.before_download()
 
+    _reset_update_progress(target_tag)
     downloader = spec.downloader_factory()
-    success = downloader.download(
-        source_order=spec.source_order,
-        proxy_url=ctx.env_config.personal_proxy if ctx.env_config.is_personal_proxy else None,
-        ghproxy_url=ctx.env_config.gh_proxy_url if ctx.env_config.is_gh_proxy else None,
-        skip_if_existed=False,
-    )
+    try:
+        success = downloader.download(
+            source_order=spec.source_order,
+            proxy_url=ctx.env_config.personal_proxy if ctx.env_config.is_personal_proxy else None,
+            ghproxy_url=ctx.env_config.gh_proxy_url if ctx.env_config.is_gh_proxy else None,
+            skip_if_existed=False,
+            status_callback=_apply_progress_callback,
+        )
+    except Exception:
+        _set_update_progress(active=False, phase='failed', message='更新包下载失败')
+        raise
     if not success:
+        _set_update_progress(active=False, phase='failed', message='更新包下载失败')
         raise HTTPException(status_code=500, detail='更新包下载失败，请检查网络或换一个下载源')
+
+    _set_update_progress(phase='installing', percent=100, message='更新包已下载，正在安装…')
 
     if spec.after_download is not None:
         spec.after_download(True)
 
+    _set_update_progress(phase='done', percent=100, message='安装已就绪，程序即将重启…')
     _schedule_exit_after_update(on_exit)
 
     return {
@@ -1298,6 +1368,10 @@ def create_app(on_theme_change=None, on_exit=None) -> FastAPI:
     @app.get('/api/options')
     def options() -> dict:
         return _options_payload()
+
+    @app.get('/api/update/progress')
+    def update_progress() -> dict:
+        return _update_progress_snapshot()
 
     @app.post('/api/update/check')
     def check_update(body: UpdateCheckRequest | None = None) -> dict:

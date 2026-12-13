@@ -192,6 +192,14 @@ async function api(path, options = {}) {
   return payload;
 }
 
+function formatBytes(value) {
+  const bytes = Number(value) || 0;
+  if (bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / Math.pow(1024, index)).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+}
+
 async function pickPath(kind, initial, notify) {
   try {
     const payload = await api('/api/dialog/pick', {
@@ -3845,8 +3853,13 @@ function SettingsPage({ data, refresh, notify }) {
   const [busy, setBusy] = useState(false);
   const [update, setUpdate] = useState(null);
   const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState(null);
+  const progressTimer = useRef(null);
 
   useEffect(() => { setForm(data.settings); }, [data.settings]);
+  useEffect(() => () => {
+    if (progressTimer.current) clearInterval(progressTimer.current);
+  }, []);
 
   const save = async () => {
     setBusy(true);
@@ -3884,10 +3897,36 @@ function SettingsPage({ data, refresh, notify }) {
     }
   };
 
+  const stopProgressPoll = () => {
+    if (progressTimer.current) {
+      clearInterval(progressTimer.current);
+      progressTimer.current = null;
+    }
+  };
+
+  const startProgressPoll = () => {
+    stopProgressPoll();
+    progressTimer.current = setInterval(async () => {
+      try {
+        const payload = await api('/api/update/progress');
+        setUpdateProgress(payload);
+        // 终态：下载完成/失败/取消，或后端已结束本次更新，不再轮询
+        const terminal = payload && (
+          !payload.active || ['done', 'failed', 'cancelled'].includes(payload.phase)
+        );
+        if (terminal) stopProgressPoll();
+      } catch (e) {
+        // 程序重启时接口会短暂不可用，忽略即可
+      }
+    }, 400);
+  };
+
   const applyUpdate = async () => {
     if (!update || !update.can_update) return;
     setUpdateBusy(true);
-    setUpdate({ ...update, message: '正在下载更新包…' });
+    setUpdate({ ...update, can_update: false, message: '正在下载更新包…' });
+    setUpdateProgress({ active: true, phase: 'preparing', percent: 0, message: '正在准备更新…' });
+    startProgressPoll();
     try {
       const payload = await api('/api/update/apply', {
         method: 'POST',
@@ -3896,6 +3935,10 @@ function SettingsPage({ data, refresh, notify }) {
       setUpdate({ ...update, can_update: false, message: payload.message });
       notify(payload.message);
     } catch (e) {
+      stopProgressPoll();
+      setUpdateProgress((current) => current
+        ? { ...current, active: false, phase: 'failed', message: e.message }
+        : null);
       setUpdate({ ...update, can_update: false, message: e.message });
       notify(e.message, true);
     } finally {
@@ -3953,6 +3996,29 @@ function SettingsPage({ data, refresh, notify }) {
         <div class="small mt" style=${{ color: update && update.can_update ? 'var(--ok)' : 'var(--t2)', whiteSpace: 'pre-wrap' }}>
           ${update ? update.message : `当前版本 ${data.version}`}
         </div>
+        ${updateProgress && updateProgress.active && updateProgress.phase !== 'idle'
+          ? html`<div class="up-progress mt">
+              <div class="up-progress-head">
+                <span>${({
+                  preparing: '准备中', connecting: '正在连接下载源', downloading: '正在下载更新包',
+                  downloaded: '下载完成', extracting: '正在解压', installing: '正在安装',
+                  done: '安装就绪', failed: '下载失败', cancelled: '已取消',
+                })[updateProgress.phase] || updateProgress.phase}</span>
+                <span class="mono">${Math.round(updateProgress.percent)}%</span>
+              </div>
+              <div class=${'up-progress-track' + (updateProgress.percent > 0 ? '' : ' up-indeterminate')}>
+                <div class="up-progress-fill" style=${{ width: (Math.max(2, updateProgress.percent)) + '%' }}></div>
+              </div>
+              <div class="up-progress-meta small">
+                ${updateProgress.total_bytes > 0
+                  ? html`${formatBytes(updateProgress.downloaded_bytes)} / ${formatBytes(updateProgress.total_bytes)}`
+                  : formatBytes(updateProgress.downloaded_bytes)}
+                ${updateProgress.bytes_per_second > 0
+                  ? html` · ${formatBytes(updateProgress.bytes_per_second)}/s` : null}
+                ${updateProgress.source_id ? html` · 源：${updateProgress.source_id}` : null}
+              </div>
+            </div>`
+          : null}
       <//>
 
       <${Card} title="运行环境" icon="monitor" sub="当前版本与进程状态">
