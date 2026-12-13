@@ -2938,6 +2938,111 @@ function RulesPage({ data, notify }) {
   </div>`;
 }
 
+/* 规则集 resume 声明编辑区：字段由 /api/resume/adapters 自述驱动，
+   与脚本「高级」页共用同一套「文本 ↔ 值」转换，但写回的是规则集文件的 resume 段。
+   这里只改声明本身；要让它对某个脚本生效，仍需到「日志规则」页点「应用到脚本」。 */
+function ResumeRuleFields({ value, onChange, adapters }) {
+  const spec = value || {};
+  const all = adapters || [];
+  const meta = all.find((item) => item.id === spec.adapter) || null;
+  const patch = (next) => onChange({ ...spec, ...next });
+  return html`
+    <${Field} label="适配器" hint="决定续跑用哪套工具的机制；不选则这段声明不会生效">
+      <select class="input" value=${spec.adapter || ''} onChange=${(event) => {
+        const adapter = event.target.value;
+        const next = { ...spec, adapter };
+        // 换适配器时清掉上一家自己的细项，别把 MAA 的路径写进 ZZZ 的规则集
+        all.forEach((item) => {
+          if (item.id === adapter) return;
+          (item.fields || []).forEach((field) => { delete next[field.key]; });
+        });
+        onChange(next);
+      }}>
+        <option value="">未选择…</option>
+        ${all.map((item) => html`<option value=${item.id} key=${item.id}>${item.name}</option>`)}
+      </select>
+    <//>
+    ${spec.adapter && all.length && !meta
+      ? html`<div class="field-hint">
+          本机不认识适配器 <code>${spec.adapter}</code>，脚本里用了会按「不启用续跑」整条重跑。
+          可改成本列表里的，或升级本程序。
+        </div>`
+      : null}
+    ${meta ? html`<div class="field-hint">${meta.desc}</div>` : null}
+
+    <${Field} label="账本周期" hint="按天则每天第一次运行从头开始；按周则每个自然周从头开始">
+      <div class="row" style=${{ gap: '8px', flexWrap: 'wrap' }}>
+        <button
+          class=${'chip-toggle' + (spec.period !== 'weekly' ? ' on' : '')}
+          onClick=${() => patch({ period: 'daily' })}
+        >按天记账</button>
+        <button
+          class=${'chip-toggle' + (spec.period === 'weekly' ? ' on' : '')}
+          onClick=${() => patch({ period: 'weekly' })}
+        >按周记账</button>
+      </div>
+    <//>
+
+    <${Field}
+      label="永不跳过的任务"
+      hint="每行一个任务名，支持 * 通配。命中的任务即使账本记为成功也照跑（如启动/退出游戏这类前提任务）"
+    >
+      <textarea class="input mono" rows="2" placeholder="*启动*&#10;*退出*"
+        value=${(spec.never_skip || []).join('\n')}
+        onInput=${(event) => patch({
+          never_skip: resumeParseList(event.target.value),
+        })}
+      ></textarea>
+    <//>
+
+    <${Field}
+      label="单任务账本周期"
+      hint="每行「任务名: weekly」，让个别任务按自然周记账，周常任务跨天重跑不该重做就写这里"
+    >
+      <textarea class="input mono" rows="2" placeholder="notify: weekly"
+        value=${resumeValueText('map', spec.tasks)}
+        onInput=${(event) => patch({ tasks: resumeParseMap(event.target.value, [':', '：']) })}
+      ></textarea>
+    <//>
+
+    ${(meta && meta.fields || []).map((field) => {
+      const kind = field.type || 'text';
+      const raw = spec[field.key];
+      const placeholder = kind === 'bool' ? '' : resumeValueText(kind, field.default);
+      const hintText = kind === 'bool'
+        ? `${field.hint}　没动过时用内置默认：${field.default === false ? '关' : '开'}`
+        : `${field.hint}　留空则用程序内置默认：${placeholder || '(无)'}`;
+      return html`<${Field} key=${field.key} label=${field.label} hint=${hintText}>
+        ${kind === 'bool' ? html`<${Switch}
+          on=${resumeBoolValue(field, raw)}
+          onChange=${(value) => patch({ [field.key]: value })}
+        />` : null}
+        ${kind === 'list' || kind === 'map' || kind === 'pairs' ? html`<textarea
+          class="input mono" rows=${kind === 'pairs' ? '4' : '2'}
+          placeholder=${placeholder}
+          value=${resumeValueText(kind, raw)}
+          onInput=${(event) => patch({
+            [field.key]: kind === 'list' ? resumeParseList(event.target.value)
+              : (kind === 'pairs' ? resumeParsePairs(event.target.value)
+                : resumeParseMap(event.target.value, [':', '：'])),
+          })}
+        ></textarea>` : null}
+        ${kind === 'int' ? html`<input class="input" type="number"
+          value=${raw === undefined || raw === null ? field.default : raw}
+          onInput=${(event) => patch({ [field.key]: event.target.value === '' ? null : Number(event.target.value) })}
+        />` : null}
+        ${kind !== 'bool' && kind !== 'list' && kind !== 'map' && kind !== 'pairs' && kind !== 'int'
+          ? html`<input class="input mono" type="text"
+              value=${raw === undefined || raw === null ? '' : String(raw)}
+              placeholder=${placeholder}
+              onInput=${(event) => patch({ [field.key]: event.target.value })}
+            />`
+          : null}
+      <//>`;
+    })}
+  `;
+}
+
 /* ------------------------------ 设置 ------------------------------ */
 
 const AI_ORIGIN_META = {
@@ -2997,6 +3102,38 @@ function AIPage({ notify }) {
   const [dryRunResult, setDryRunResult] = useAIState('dryRunResult', null);
   const [dryRunning, setDryRunning] = useAIState('dryRunning', false);
   const [dryRunError, setDryRunError] = useAIState('dryRunError', '');
+  // 规则集 resume 声明：与 AI 规则草案完全独立的两条写回路径
+  const [resumeDecl, setResumeDecl] = useAIState('resumeDecl', {});
+  const [resumeEdit, setResumeEdit] = useAIState('resumeEdit', {});
+  const [resumeLoadedFor, setResumeLoadedFor] = useAIState('resumeLoadedFor', '');
+  const [resumeSaving, setResumeSaving] = useAIState('resumeSaving', false);
+
+  useEffect(() => {
+    loadResumeAdapters();
+  }, []);
+
+  // 切换规则集时重新读取它的 resume 段；未读出来时保持编辑区为空，不沿用上一家的声明
+  useEffect(() => {
+    if (!profileId || resumeLoadedFor === profileId) return;
+    let cancelled = false;
+    // 适配器自述与声明一起就绪，组件一次渲染就能翻译适配器名和专属字段
+    Promise.resolve(loadResumeAdapters())
+      .then(() => api(`/api/resume-rules?profile_id=${encodeURIComponent(profileId)}`))
+      .then((payload) => {
+        if (cancelled) return;
+        const declaration = payload.resume || {};
+        setResumeDecl(declaration);
+        setResumeEdit({ ...declaration });
+        setResumeLoadedFor(profileId);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setResumeDecl({});
+        setResumeEdit({});
+        setResumeLoadedFor(profileId);
+      });
+    return () => { cancelled = true; };
+  }, [profileId, resumeLoadedFor]);
 
   useEffect(() => {
     (async () => {
@@ -3030,6 +3167,34 @@ function AIPage({ notify }) {
   }, []);
 
   const patch = (key, value) => setSettings((current) => ({ ...current, [key]: value }));
+
+  const saveResumeRules = async () => {
+    if (!profileId) { notify('先选择规则集', true); return; }
+    // 只提交真正改过的键；没渲染出来的 markers 等字段交给后端原样保留
+    const changes = {};
+    const keys = new Set([...Object.keys(resumeDecl), ...Object.keys(resumeEdit)]);
+    keys.forEach((key) => {
+      if (JSON.stringify(resumeDecl[key]) === JSON.stringify(resumeEdit[key])) return;
+      changes[key] = resumeEdit[key] === undefined ? null : resumeEdit[key];
+    });
+    if (!Object.keys(changes).length) { notify('续跑声明没有改动', true); return; }
+    setResumeSaving(true);
+    try {
+      const payload = await api('/api/resume-rules', {
+        method: 'POST',
+        body: JSON.stringify({ profile_id: profileId, changes }),
+      });
+      const declaration = payload.profile.resume || {};
+      setResumeDecl(declaration);
+      setResumeEdit({ ...declaration });
+      setProfiles(payload.profiles || profiles);
+      notify(`续跑声明已写回 ${profileId}（v${payload.profile.version}）。要在脚本里生效，还需到「日志规则」页点「应用到脚本」`);
+    } catch (error) {
+      notify(error.message, true);
+    } finally {
+      setResumeSaving(false);
+    }
+  };
 
   const pickProfile = (id) => {
     setProfileId(id);
@@ -3394,6 +3559,30 @@ function AIPage({ notify }) {
           </div>
         <//>`
       : null}
+
+    <${Card}
+      title="失败重跑规则集"
+      icon="repeat"
+      sub=${profileId
+        ? `${profileId} · 只改规则集文件的 resume 段，与上面的 AI 规则写回互不影响`
+        : '先选择规则集'}
+      actions=${html`<div class="detail-actions">
+        <button class="btn btn-sm" onClick=${() => setResumeEdit({ ...resumeDecl })} disabled=${resumeSaving}>放弃改动</button>
+        <button class="btn btn-sm btn-primary" onClick=${saveResumeRules} disabled=${resumeSaving || !profileId}>
+          <${Icon} name="save" />${resumeSaving ? '保存中…' : '保存续跑声明'}
+        </button>
+      </div>`}
+    >
+      ${resumeLoadedFor !== profileId || !profileId
+        ? html`<div class="notice hint">读取规则集的续跑声明…</div>`
+        : html`<${ResumeRuleFields}
+            value=${resumeEdit} onChange=${setResumeEdit} adapters=${RESUME_ADAPTERS}
+          />`}
+      <div class="notice hint">
+        这里改的是规则集 <code>resume</code> 段：只覆盖真正改过的键，段内注释和 fail_fast / stall / loop /
+        rules 等段落逐字保留，写前自动备份。保存后还要到「日志规则」页点「应用到脚本」，脚本才会用上新声明。
+      </div>
+    <//>
   `;
 
   const stepTwo = html`

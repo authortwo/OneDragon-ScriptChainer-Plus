@@ -216,6 +216,13 @@ class RuleApplyRequest(BaseModel):
     index: int = 0
 
 
+class RuleResumeRequest(BaseModel):
+    """增量更新规则集的 resume 声明；值为 null 表示删除该键。"""
+
+    profile_id: str
+    changes: dict
+
+
 class AISettingsPatch(BaseModel):
     """AI 模型设置的部分更新；api_key 只在填写时覆盖，留空表示不改。"""
 
@@ -1382,6 +1389,32 @@ def create_app(on_theme_change=None, on_exit=None) -> FastAPI:
             },
             'chain': _chain_payload(body.chain),
         }
+
+    # ------------------------------------------------------------------
+    # 规则集 resume 声明：与 /api/ai/apply 分开，两条写回路径互不覆盖。
+    # 路径独立而不是 /api/rules/resume，避开上面 /api/rules/{profile_id} 的动态匹配。
+    # ------------------------------------------------------------------
+
+    @app.get('/api/resume-rules')
+    def get_resume_rules(profile_id: str) -> dict:
+        try:
+            profile = log_rules.get_profile(profile_id)
+        except log_rules.RuleFileError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            'profile_id': profile['id'],
+            'name': profile['name'],
+            'version': profile['version'],
+            'resume': profile.get('resume') or {},
+        }
+
+    @app.post('/api/resume-rules')
+    def save_resume_rules(body: RuleResumeRequest) -> dict:
+        try:
+            profile = log_rules.replace_resume(body.profile_id, body.changes)
+        except log_rules.RuleFileError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {'profile': profile, 'profiles': log_rules.list_profiles()}
 
     # ------------------------------------------------------------------
     # 失败重跑续跑：适配器自述（脚本「高级」页的续跑开关按它渲染）

@@ -349,20 +349,19 @@ def import_profile(source: str, overwrite: bool = False, game: str | None = None
     return _summary(_read(target))
 
 
-def _split_rules_block(text: str) -> tuple[str, str]:
-    """把规则文件切成「rules: 之前」「rules: 之后」两段。
+def _split_top_level_block(text: str, key: str) -> tuple[str, str, str]:
+    """按顶格键把规则文件切成「之前 / 段内容（含键行） / 之后」三段。
 
-    写回时只重建 rules 段，其余内容（头部大段说明、fail_fast / stall / loop
-    的参数与注释）逐字保留 —— 这些注释是规则集的推理过程，比规则本身更难重写。
-    找不到顶格的 rules: 时抛错，宁可不写也不猜。
+    段内的注释一律缩进两格，顶格注释只出现在段外 —— 据此定位段尾，
+    不依赖段在文件里的位置。bettergi / maa 的 resume 在 rules 之前，
+    zzz 的 resume 在 rules 之后，写回时必须都能处理。
+    找不到顶格的 ``key:`` 时抛错，宁可不写也不猜。
     """
-    match = re.search(r'(?m)^rules:[ \t]*$', text)
+    match = re.search(rf'(?m)^{re.escape(key)}:[ \t]*$', text)
     if match is None:
-        raise RuleFileError('规则文件里找不到顶格的 rules: 段，无法安全写回')
+        raise RuleFileError(f'规则文件里找不到顶格的 {key}: 段，无法安全写回')
     header = text[:match.start()]
     rest = text[match.end():]
-    # rules 段的结束位置：第一条「顶格、非列表项」的行。顶格注释也算结束——
-    # 现有的三个规则集里，段内注释一律缩进两格，顶格注释只出现在段外。
     tail_at = len(rest)
     for line_match in re.finditer(r'(?m)^.*$', rest):
         line = line_match.group(0)
@@ -370,7 +369,13 @@ def _split_rules_block(text: str) -> tuple[str, str]:
             continue
         tail_at = line_match.start()
         break
-    return header, rest[tail_at:]
+    return header, match.group(0) + rest[:tail_at], rest[tail_at:]
+
+
+def _split_rules_block(text: str) -> tuple[str, str]:
+    """把规则文件切成「rules: 之前」「rules: 之后」两段（AI 写回 rules 用）。"""
+    header, _body, tail = _split_top_level_block(text, 'rules')
+    return header, tail
 
 
 def replace_rules(profile_id: str, rules: list[dict]) -> dict:
@@ -406,6 +411,108 @@ def replace_rules(profile_id: str, rules: list[dict]) -> dict:
         + ''.join(f'  {line}\n' for line in body.splitlines())
     )
     path.write_text(header + block + tail, encoding='utf-8')
+    return get_profile(profile_id)
+
+
+_RE_RESUME_KEY = re.compile(r'^  ([A-Za-z0-9_-]+):')
+
+
+def _render_yaml_value(key: str, value, indent: str = '  ') -> str:
+    """渲染单个 resume 键，缩进到段内层级。"""
+    body = yaml.safe_dump(
+        {key: value}, allow_unicode=True, sort_keys=False,
+        default_flow_style=False, width=1_000_000,
+    )
+    return ''.join(f'{indent}{line}\n' for line in body.splitlines())
+
+
+def _render_resume_block(body: str, resume: dict) -> str:
+    """在原 resume 段文本上按键替换值，逐字保留注释行。
+
+    ``body`` 是 ``_split_top_level_block`` 返回的段内容（含 ``resume:`` 行）。
+    value 为 None 的键从段里删除（连同它的缩进行）；原文件没有的新键追加到段末。
+    前端可以只提交自己编辑过的键，不必把 markers 这类没渲染的字段原样带回；
+    注释里的 ``# tasks:`` 之类不会匹配键行，因此原样保留。
+    """
+    lines = body.splitlines(keepends=True)
+    if not lines:
+        raise RuleFileError('resume 段内容为空，无法安全写回')
+    out = [lines[0]]
+    handled: set[str] = set()
+    index = 1
+    while index < len(lines):
+        line = lines[index]
+        match = _RE_RESUME_KEY.match(line)
+        if match is None:
+            out.append(line)
+            index += 1
+            continue
+        key = match.group(1)
+        handled.add(key)
+        if key in resume:
+            if resume[key] is not None:
+                out.append(_render_yaml_value(key, resume[key]))
+        else:
+            # 没提交的键保持不变，交回注释与缺省值共同决定
+            out.append(line)
+            index += 1
+            continue
+        index += 1
+        # 跟在键后面的缩进行属于它的值，一起替换/删除
+        while index < len(lines) and lines[index].startswith('    ') and lines[index].strip():
+            index += 1
+    for key, value in resume.items():
+        if key not in handled:
+            out.append(_render_yaml_value(key, value))
+    return ''.join(out)
+
+
+def replace_resume(profile_id: str, changes: dict) -> dict:
+    """增量更新规则集的 resume 段：只改提交的键，其余段与注释逐字保留。
+
+    ``changes`` 里值为 None 的键表示删除该声明；其余值按键覆盖。
+    没有声明 resume 的规则集会在 rules 段前面插入一段（或文件末尾）。
+    写前校验完整规则集，写前备份旧文件。与 ``replace_rules`` 独立，
+    两条写回路径互不覆盖。
+    """
+    if not isinstance(changes, dict) or not changes:
+        raise RuleFileError('resume 声明为空，未做修改')
+    path = _resolve(profile_id)
+    original = path.read_text(encoding='utf-8')
+    data = _load_yaml(path)
+    new_version = int(data.get('version') or 1) + 1
+    current = dict(data.get('resume') or {})
+    for key, value in changes.items():
+        if value is None:
+            current.pop(key, None)
+        else:
+            current[key] = value
+
+    candidate = dict(data)
+    candidate['version'] = new_version
+    candidate['resume'] = current
+    _validate(candidate, path)
+
+    try:
+        header, body, tail = _split_top_level_block(original, 'resume')
+        text = header + _render_resume_block(body, changes) + tail
+    except RuleFileError as exc:
+        if '找不到顶格的 resume:' not in str(exc):
+            raise
+        rendered = 'resume:\n' + ''.join(
+            _render_yaml_value(key, value) for key, value in current.items()
+            if value is not None
+        ) + '\n'
+        rules_match = re.search(r'(?m)^rules:[ \t]*$', original)
+        if rules_match is not None:
+            text = original[:rules_match.start()] + rendered + original[rules_match.start():]
+        else:
+            text = original.rstrip('\n') + '\n\n' + rendered
+    text = re.sub(r'(?m)^version:[ \t]*\d+[ \t]*$', f'version: {new_version}', text, count=1)
+
+    stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+    shutil.copyfile(path, path.parent / f'{path.name}.bak-{stamp}')
+    path.write_text(text, encoding='utf-8')
     return get_profile(profile_id)
 
 
