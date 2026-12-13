@@ -4,6 +4,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from script_chainer.services import log_rules
 from script_chainer.services.script_rules import LogRuleMonitor, LoopRule, parse_loop
@@ -46,6 +47,141 @@ def _gui(clock: str, level: str, message: str, source: str = 'task_flow.py',
 
 APP_BOUND = '指令[ 执行应用组 one_dragon ] 节点 执行应用 -> 执行应用 返回状态 {}'
 
+# 测试专用的 MaaFW 框架日志规则集（不是内置规则集，不会出现在界面下拉里）。
+# 口径与旧的框架日志诊断规则集一致：段 = task start → task end，步进 = 节点名，
+# 推进量 = 段内不同节点数；stall 按框架日志的行频校准，并整级排除 DBG/TRC。
+_MAAFW_PROFILE = r'''
+version: 1
+id: maafw_fixture
+name: MaaFW 框架日志（测试用）
+description: 框架日志排版的解析、任务段切分与级别过滤口径
+
+probe:
+  include: ['maafw*.log']
+  max_files: 6
+
+fail_fast:
+  enabled: true
+  action: report
+  grace_seconds: 60
+
+stall:
+  enabled: true
+  window_minutes: 3
+  min_repeats: 900
+  ignore_levels: ['DBG', 'TRC']
+  grace_seconds: 60
+
+loop:
+  enabled: true
+  segment_start: 'task start:'
+  segment_end: 'task end:'
+  step_pattern: '\[msg=Node\.PipelineNode\.Starting\] \[details=\{.*?"name":"([^"]+)"'
+  progress_pattern: ''
+  min_iterations: 200
+  max_progress: 8
+  same_state_repeats: 90
+  runtime: true
+  grace_seconds: 60
+
+rules:
+  - id: env.device-lost
+    name: 截图失联（游戏窗口丢失）
+    level: fatal
+    action: stop_chain
+    match: '(?:controller screencap failed|failed to screencap|GetDC failed)'
+
+  - id: task.end-failed
+    name: 任务返回失败
+    level: task
+    action: stop_task
+    match: 'task end:.*\[ret=false\]'
+
+  - id: task.node-timeout
+    name: 节点识别超时
+    level: task
+    action: stop_task
+    match: 'Task timeout \[pretask\.name='
+
+  - id: task.invalid-node
+    name: 节点跳转失败
+    level: task
+    action: stop_task
+    match: 'invalid node id, handle error'
+
+  - id: task.node-failed
+    name: 节点执行失败
+    level: task
+    action: stop_task
+    match: '\[msg=Node\.PipelineNode\.Failed\]'
+
+  - id: task.on-error-snapshot
+    name: 自动保存错误截图
+    level: task
+    action: stop_task
+    match: 'save on error to'
+
+  - id: noise.ocr-cache
+    name: OCR 批缓存为空
+    level: ignore
+    action: continue
+    match: 'cache is empty'
+
+  - id: noise.timing-tick
+    name: 耗时记录行
+    level: ignore
+    action: continue
+    match: '\d+ms\s*$'
+
+  - id: noise.io-dump
+    name: 输入/识别转储行
+    level: ignore
+    action: continue
+    match: '(?:\[key=\d+\]|\[config_\.mode=|\[results=\[\{|\[rois=|\[prefetch_batch_ocr)'
+
+  - id: noise.ocr-size
+    name: OCR 结果尺寸不匹配
+    level: ignore
+    action: continue
+    match: 'Wrong ocr_result size'
+
+  - id: noise.empty-image
+    name: 空图像跳过 ROI 校正
+    level: ignore
+    action: continue
+    match: 'image is empty'
+
+  - id: noise.manual-stop
+    name: 手动停止任务
+    level: ignore
+    action: continue
+    match: 'need_to_stop \[node\.name='
+
+  - id: noise.gpu-adapter
+    name: 虚拟/基础显卡被跳过
+    level: ignore
+    action: continue
+    match: '(?:virtual adapters|software adapter|adapter has less than \d+GB video memory)'
+
+  - id: noise.non-json-entry
+    name: 资源目录含非 JSON 文件
+    level: ignore
+    action: continue
+    match: 'entry is not \*\.json or \*\.jsonc, skip'
+
+  - id: info.missing-node
+    name: 节点定义缺失
+    level: ignore
+    action: continue
+    match: 'task not found \[node_name='
+
+  - id: info.empty-rect
+    name: 自定义动作目标区域为空
+    level: ignore
+    action: continue
+    match: 'custom action target rect is empty'
+'''
+
 
 class ProfileLoadTest(unittest.TestCase):
     """内置规则集能被正确加载。"""
@@ -65,7 +201,7 @@ class ProfileLoadTest(unittest.TestCase):
     def test_profiles_declare_games(self):
         """每个内置规则集都应声明支持的游戏，供界面按游戏过滤。"""
         self.assertEqual(log_rules.get_profile('bettergi')['games'], ['YuanShen.exe'])
-        self.assertEqual(log_rules.get_profile('maa_bbb')['games'], ['BH3.exe'])
+        self.assertEqual(log_rules.get_profile('maa')['games'], ['BH3.exe'])
         self.assertEqual(log_rules.get_profile('zzz_onedragon')['games'], ['ZenlessZoneZero.exe'])
 
     def test_game_label(self):
@@ -151,23 +287,39 @@ class ValidationTest(unittest.TestCase):
 
 
 class ProbeMaaTest(unittest.TestCase):
-    """MaaFW 排版：记录头解析、任务失败命中、同节点连续打转。"""
+    """MaaFW 框架排版：记录头解析、任务失败命中、同节点连续打转。
 
-    def test_maa_profile(self):
-        profile = log_rules.get_profile('maa_bbb')
+    内置规则集只留运行时口径的 ``maa``（按 stdout 流校准）；框架日志
+    （``maafw.log``）的解析、任务段切分与 ``ignore_levels`` 口径改由这份测试专用
+    规则集锁住 —— 删掉旧的框架日志规则集之后，这段覆盖不能跟着消失。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        (self.dir / 'maafw_fixture.yml').write_text(_MAAFW_PROFILE, encoding='utf-8')
+        self.patch = mock.patch.object(log_rules, 'rules_dir', return_value=self.dir)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_maafw_profile(self):
+        profile = log_rules.get_profile('maafw_fixture')
         self.assertEqual(profile['total'], 16)
         self.assertEqual(profile['levels'], {'fatal': 1, 'task': 5, 'ignore': 10})
         self.assertEqual(profile['probe']['include'], ['maafw*.log'])
         self.assertEqual(profile['loop']['segment_start'], 'task start:')
         # 显式留空的 progress_pattern = 用不同节点数当推进量
         self.assertEqual(profile['loop']['progress_pattern'], '')
+        # 框架日志行频极高：stall 阈值按那条流校准，DBG/TRC 整级排除
+        self.assertEqual(profile['stall']['ignore_levels'], ['DBG', 'TRC'])
 
     def test_parse_maa_records(self):
         text = (_maa('05:00:01.000', 'INF', 'hello')
                 + _maa('05:00:02.000', 'ERR', 'controller screencap failed'))
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, 'maafw.log').write_text(text, encoding='utf-8')
-            result = log_rules.probe('maa_bbb', tmp)
+            result = log_rules.probe('maafw_fixture', tmp)
 
         self.assertEqual(result['log_format'], 'maa')
         self.assertEqual(result['records'], 2)
@@ -181,7 +333,7 @@ class ProbeMaaTest(unittest.TestCase):
         text = _maa_task('任务奖励领取-任务开始层', ['点击领取', '领取失败'], ret='false')
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, 'maafw.log').write_text(text, encoding='utf-8')
-            result = log_rules.probe('maa_bbb', tmp)
+            result = log_rules.probe('maafw_fixture', tmp)
 
         hits = {item['id']: item['hits'] for item in result['rules']}
         self.assertEqual(hits['task.end-failed'], 1)
@@ -193,7 +345,7 @@ class ProbeMaaTest(unittest.TestCase):
         text = _maa_task('家园远征-开始任务层', nodes, ret='true')
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, 'maafw.log').write_text(text, encoding='utf-8')
-            result = log_rules.probe('maa_bbb', tmp)
+            result = log_rules.probe('maafw_fixture', tmp)
 
         loop = result['loop']
         self.assertEqual(loop['segments'], 1)
@@ -208,7 +360,7 @@ class ProbeMaaTest(unittest.TestCase):
         text = _maa_task('每日活跃-任务开始层', nodes, ret='true')
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, 'maafw.log').write_text(text, encoding='utf-8')
-            result = log_rules.probe('maa_bbb', tmp)
+            result = log_rules.probe('maafw_fixture', tmp)
 
         self.assertFalse(result['loop']['triggered'])
 
@@ -221,7 +373,7 @@ class ProbeMaaTest(unittest.TestCase):
             Path(tmp, 'maafw.log').write_text(maa + noisy, encoding='utf-8')
             Path(tmp, 'gui.log').write_text('[2026-11-26 05:23:41,330][INFO][main.py][L1][x] | 无关日志\n',
                                             encoding='utf-8')
-            result = log_rules.probe('maa_bbb', tmp)
+            result = log_rules.probe('maafw_fixture', tmp)
 
         self.assertEqual(result['files'], 1)
         self.assertEqual(result['records'], 63)
