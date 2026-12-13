@@ -340,3 +340,57 @@ rules:
     hits: 58
     hint: >-
       自动战斗判断前台角色终结技可用时打一行，一场战斗几十条，同角色同文本。
+
+# ---------------------------------------------------------------------------
+# 失败重跑续跑声明（2026-12-13）
+#
+# ZZZ 与 BetterGI / MAA 两家不同，务必先看清楚再改这里：
+#
+# 1. 工具启动参数只有 -o -i <实例号>（如 -i 1 / -i 2），没有可替换的
+#    「配置文件名 / 配置 id」。应用开关在 config/<实例号>/one_dragon/_group.yml，
+#    实例号必须在 config/one_dragon.yml 注册过。做配置副本要往工具全局配置
+#    塞临时实例，侵入大且容易污染账号 —— 这里不这么做。
+#
+# 2. 工具原生就会按游戏日跳过已完成的应用：
+#       group_application.py: run_record.check_and_update_status()
+#                             if run_record.is_done: return 应用已完成 X
+#    判定数据在 config/<实例号>/app_run_record/<app_id>.yml 的
+#    run_status（1=成功 2=失败 0=未运行）与 dt。
+#    所以「跳过已成功任务」这件事工具自己就在做，脚本侧只负责记账与
+#    下一次要不要整条跳过，不再造一套副本机制。
+#
+# 3. dt 按 UTC+4（国服 game_refresh_hour_offset=4）算，不是本机自然日。
+#    refresh_offset 写 4；美服 -9、欧服 -3、亚服 4。填错会把当天成功的应用
+#    判成没成功，重跑一遍。
+#
+# 4. 适配器全程只读工具目录：读 _group.yml、app_run_record、.log，
+#    不写、不复制、不还原工具的任何文件。账本记在脚本自己的
+#    config/state/resume_ledger.json，按「链 + 实例号 + 周期」分桶。
+#
+# 5. 只有工具自己报告成功（run_status=1 且 dt 是当日）的应用才入账；
+#    日志里的「应用已完成 X」是中文 op_name，映射不回 app_id，只作旁证。
+#    不确定的一律不记 —— 宁可重跑，不可漏跑。
+#
+# 按钮在脚本「高级」页；点「应用到脚本」会整段覆盖脚本里的 resume。
+# ---------------------------------------------------------------------------
+resume:
+  enabled: true
+  adapter: zzz_onedragon
+  # 账本周期：daily 按天失效，weekly 按自然周失效。
+  # 工具自身是「按游戏日跳过」，这里是脚本账本层，两者独立。
+  period: daily
+  # 实例号：留空表示从启动参数的 -i / --instance 解析。两条 zzz 脚本
+  # 分别是 -i 1 / -i 2，落到 config/01 与 config/02。
+  # instance: '1'
+  config_dir: config
+  log_dir: .log
+  group_id: one_dragon
+  refresh_offset: 4
+  # 永不跳过的任务名（支持 * 通配）。ZZZ 的「切换账号」是一条龙顶层节点，
+  # 不在应用组里，不受续跑影响；这里留空即可。若将来有前提类应用，
+  # 用 app_id（英文，如 notify）写在这里，命中后即使账本成功也照常跑。
+  never_skip: []
+  # 单应用账本周期覆盖，键是 app_id（英文），不是日志里的中文名。
+  # 周常应用（如恶名狩猎）跨天重跑不该重做时写这里：
+  # tasks:
+  #   notorious_hunt: weekly

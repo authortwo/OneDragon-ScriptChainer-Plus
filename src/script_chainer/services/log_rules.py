@@ -538,11 +538,13 @@ def _resume_params(profile: dict) -> dict:
         if key in cfg and cfg.get(key) is not None:
             params[key] = bettergi_cleaned[key]
     params.update(_maa_params(cfg))
+    params.update(_zzz_params(cfg))
     return params
 
 
 # BetterGI 适配器（bettergi_onedragon）专用声明：和 _MAA_KEYS 一样，
 # 只有规则集里写了才透传，没写的键由适配器用自己的缺省值。
+# config_dir / log_dir 与 ZZZ 同名，两边都读，缺省值一致。
 _BETTERGI_KEYS = (
     'config_dir',
     'user_config',
@@ -564,6 +566,27 @@ _MAA_KEYS = (
     'fail_on_task_error',
     'end_grace_seconds',
 )
+
+# ZZZ 适配器（zzz_onedragon）专用声明：只读工具目录，不写副本。
+# config_dir / log_dir 与 BetterGI 共用同名键，缺省值也一样。
+_ZZZ_KEYS = (
+    'instance',
+    'group_id',
+    'refresh_offset',
+)
+
+
+def _zzz_params(cfg: dict) -> dict:
+    """透传 ZZZ 适配器声明；没写的键不出现，由适配器用缺省值。"""
+    params: dict = {}
+    for key in _ZZZ_KEYS:
+        if key not in cfg or cfg.get(key) is None:
+            continue
+        value = cfg.get(key)
+        if isinstance(value, str):
+            value = value.strip()
+        params[key] = value
+    return params
 
 
 def _maa_params(cfg: dict) -> dict:
