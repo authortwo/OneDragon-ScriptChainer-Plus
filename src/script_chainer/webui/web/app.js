@@ -3254,9 +3254,7 @@ function AIModelSettingsCard({ notify }) {
         temperature: Number(settings.temperature) || 0,
         max_tokens: Number(settings.max_tokens) || 4000,
         max_sample_chars: Number(settings.max_sample_chars) || 24000,
-        update_mode: settings.update_mode || 'incremental',
         verify_ssl: !!settings.verify_ssl,
-        prompt_extra: settings.prompt_extra || '',
         clear_key: false,
       };
       if (keyInput.trim()) body.api_key = keyInput.trim();
@@ -3319,10 +3317,6 @@ function AIModelSettingsCard({ notify }) {
     <//>`;
   }
 
-  const modeOptions = settings.update_modes || [
-    { value: 'incremental', label: '增量补充' },
-    { value: 'rewrite', label: '整体重写' },
-  ];
   const keyHint = settings.has_key
     ? `已保存：${settings.masked_key}（密文存盘，界面不回显明文）`
     : '尚未配置密钥；本地模型（Ollama 等）可填任意占位符';
@@ -3375,22 +3369,15 @@ function AIModelSettingsCard({ notify }) {
           <input class="input" type="number" value=${settings.max_sample_chars} onInput=${(e) => patch('max_sample_chars', e.target.value)} />
         <//>
       </div>
-      <${Field} label="更新策略" hint="增量补充只补缺失的失败模式；整体重写会重排整张规则表">
-        <select class="input" value=${settings.update_mode} onChange=${(e) => patch('update_mode', e.target.value)}>
-          ${modeOptions.map((item) => html`<option key=${item.value} value=${item.value}>${item.label}</option>`)}
-        </select>
-      <//>
       <${ToggleRow}
         title="校验 HTTPS 证书"
         desc="内网自签证书的端点可关掉；公网端点建议保持开启"
         on=${!!settings.verify_ssl}
         onChange=${(value) => patch('verify_ssl', value)}
       />
-      <${Field} label="领域补充说明（可选）" hint="告诉模型这台机器上什么是正常的，例如「推送成功是每个任务一条，不算错误」">
-        <textarea class="input" rows="3" value=${settings.prompt_extra || ''}
-          onInput=${(e) => patch('prompt_extra', e.target.value)}
-          placeholder="例如：体力不足、找不到已解锁的副本属于正常情况，不要判失败"></textarea>
-      <//>
+      <div class="notice hint">
+        分析行为相关的设置（更新策略、领域补充说明）已移到「AI 日志分析」页的第一步配置区。
+      </div>
       ${testResult
         ? html`<div class=${'test-result ' + (testResult.ok ? 'ok' : 'err')}>
             <${Icon} name=${testResult.ok ? 'check-circle-2' : 'alert-circle'} size=${15} />
@@ -3410,7 +3397,7 @@ const RESUME_FIELD_LABELS = {
 /* AI 续跑声明向导：四步独立子流程（生成草案 → 人工确认 → 日志试跑 → 写回 resume 段）。
    状态全部走 useAIState，切换页面不会丢；写回复用 /api/resume-rules，
    与日志规则草案的 /api/ai/apply 是两条互不覆盖的路径。 */
-function AIResumeWizard({ notify, gotoSettings, settings, profiles, profileId, pickProfile, logPath, setLogPath, onApplied }) {
+function AIResumeWizard({ notify, gotoSettings, settings, profiles, profileId, pickProfile, logPath, setLogPath, updatePref, onApplied }) {
   const [step, setStep] = useAIState('rw.step', 1);
   const [result, setResult] = useAIState('rw.result', null);
   const [edit, setEdit] = useAIState('rw.edit', {});
@@ -3542,7 +3529,7 @@ function AIResumeWizard({ notify, gotoSettings, settings, profiles, profileId, p
         分析只产出草案，写入必须由你逐项确认并试跑
       </div>
       <div class="grow"></div>
-      <button class="btn" onClick=${() => gotoSettings && gotoSettings()} title="模型接口、更新策略等设置已移到设置页">
+      <button class="btn" onClick=${() => gotoSettings && gotoSettings()} title="模型接口、密钥等设置已移到设置页">
         <${Icon} name="settings" />模型设置
       </button>
     </div>
@@ -3551,7 +3538,7 @@ function AIResumeWizard({ notify, gotoSettings, settings, profiles, profileId, p
       <${Icon} name="bot" size=${15} />
       <div class="grow">
         ${settings.enabled
-          ? html`模型已就绪：<span class="mono">${settings.model || '未填模型名'}</span>。要改接口或密钥，请到「设置」页。`
+          ? html`模型已就绪：<span class="mono">${settings.model || '未填模型名'}</span>。要改接口或密钥，请到「设置」页；领域补充说明在本页下方配置。`
           : html`AI 分析未启用。请到「设置」页配置模型接口并打开「启用 AI 分析」后再来这里。`}
       </div>
       ${gotoSettings
@@ -3579,6 +3566,12 @@ function AIResumeWizard({ notify, gotoSettings, settings, profiles, profileId, p
         pickLabel="选择目录"
         notify=${notify}
       />
+      <${Field} label="领域补充说明（可选）" hint="告诉模型这台机器上什么是正常的，改动即时保存；与「运行状态规则集」共用同一份说明">
+        <textarea class="input" rows="2" value=${(settings && settings.prompt_extra) || ''}
+          onInput=${(e) => updatePref && updatePref('prompt_extra', e.target.value, false)}
+          onBlur=${(e) => updatePref && updatePref('prompt_extra', e.target.value, true)}
+          placeholder="例如：体力不足、找不到已解锁的副本属于正常情况，不要判失败"></textarea>
+      <//>
       <div class="notice hint" style=${{ marginBottom: '10px' }}>
         <${Icon} name="bot" size=${15} />
         <div class="grow">
@@ -3956,6 +3949,21 @@ function AIPage({ notify, gotoSettings }) {
     ? `已保存：${settings.masked_key}（密文存盘，界面不回显明文）`
     : '尚未配置密钥；本地模型（Ollama 等）可填任意占位符';
 
+  // 分析偏好（更新策略、领域补充说明）属于分析页，改完即时写盘，只提交改动的字段。
+  // settings 与设置页共享同一份缓存，setSettings 后两页保持一致。
+  const updatePref = async (key, value, saveNow) => {
+    setSettings((cur) => ({ ...cur, [key]: value }));
+    if (!saveNow) return;
+    try {
+      const payload = await api('/api/ai/settings', {
+        method: 'PUT', body: JSON.stringify({ [key]: value }),
+      });
+      setSettings(payload);
+    } catch (e) {
+      notify(e.message, true);
+    }
+  };
+
   const stepDefs = [
     { n: 1, label: '配置与分析', done: step > 1 },
     { n: 2, label: '草案展示', done: step > 2, disabled: !result },
@@ -3982,7 +3990,7 @@ function AIPage({ notify, gotoSettings }) {
         分析只产出草案，写入必须由你勾选确认
       </div>
       <div class="grow"></div>
-      <button class="btn" onClick=${() => gotoSettings && gotoSettings()} title="模型接口、更新策略等设置已移到设置页">
+      <button class="btn" onClick=${() => gotoSettings && gotoSettings()} title="模型接口、密钥等设置已移到设置页">
         <${Icon} name="settings" />模型设置
       </button>
     </div>
@@ -3991,7 +3999,7 @@ function AIPage({ notify, gotoSettings }) {
       <${Icon} name="bot" size=${15} />
       <div class="grow">
         ${settings.enabled
-          ? html`模型已就绪：<span class="mono">${settings.model || '未填模型名'}</span> · 更新策略 ${(modeOptions.find((item) => item.value === settings.update_mode) || {}).label || settings.update_mode}。要改接口、密钥或策略，请到「设置」页。`
+          ? html`模型已就绪：<span class="mono">${settings.model || '未填模型名'}</span>。要改接口或密钥，请到「设置」页；更新策略与领域补充说明在本页下方配置。`
           : html`AI 分析未启用。请到「设置」页配置模型接口并打开「启用 AI 分析」后再来这里分析。`}
       </div>
       ${gotoSettings
@@ -4006,8 +4014,11 @@ function AIPage({ notify, gotoSettings }) {
             ${profiles.map((item) => html`<option key=${item.id} value=${item.id}>${item.name}</option>`)}
           </select>
         <//>
-        <${Field} label="更新策略" hint="在「设置」页的 AI 模型接口里修改">
-          <input class="input" value=${(modeOptions.find((item) => item.value === settings.update_mode) || {}).label || settings.update_mode || ''} disabled />
+        <${Field} label="更新策略" hint="增量补充只补缺失的失败模式；整体重写会重排整张规则表">
+          <select class="input" value=${settings.update_mode || 'incremental'}
+            onChange=${(e) => updatePref('update_mode', e.target.value, true)}>
+            ${modeOptions.map((item) => html`<option key=${item.value} value=${item.value}>${item.label}</option>`)}
+          </select>
         <//>
       </div>
       <${PathInput}
@@ -4019,6 +4030,12 @@ function AIPage({ notify, gotoSettings }) {
         pickLabel="选择目录"
         notify=${notify}
       />
+      <${Field} label="领域补充说明（可选）" hint="告诉模型这台机器上什么是正常的，改动即时保存；例如「推送成功是每个任务一条，不算错误」">
+        <textarea class="input" rows="2" value=${settings.prompt_extra || ''}
+          onInput=${(e) => updatePref('prompt_extra', e.target.value, false)}
+          onBlur=${(e) => updatePref('prompt_extra', e.target.value, true)}
+          placeholder="例如：体力不足、找不到已解锁的副本属于正常情况，不要判失败"></textarea>
+      <//>
       <div class="detail-actions">
         <button class="btn btn-primary" onClick=${analyze} disabled=${analyzing || !settings.enabled}>
           <${Icon} name="play" />${analyzing ? '分析中…（本地推理模型可能要几分钟）' : '开始分析'}
@@ -4275,6 +4292,7 @@ function AIPage({ notify, gotoSettings }) {
       pickProfile=${pickProfile}
       logPath=${logPath}
       setLogPath=${setLogPath}
+      updatePref=${updatePref}
     />
   `;
 
