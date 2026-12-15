@@ -285,6 +285,21 @@ class AIDryRunRequest(BaseModel):
     rules: list[AIRuleItem]
 
 
+class AIResumeAnalyzeRequest(BaseModel):
+    """分析日志生成续跑声明草案；不写任何文件。"""
+
+    profile_id: str
+    log_path: str
+
+
+class AIResumeDryRunRequest(BaseModel):
+    """用真实日志验证人工确认后的续跑声明；不写任何文件。"""
+
+    profile_id: str
+    log_path: str
+    resume: dict
+
+
 class _Runtime:
     """由 GUI 拉起的运行子进程。"""
 
@@ -1603,6 +1618,32 @@ def create_app(on_theme_change=None, on_exit=None) -> FastAPI:
         except ai_analyzer.AIAnalysisError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {'profile': profile, 'profiles': log_rules.list_profiles()}
+
+    # ------------------------------------------------------------------
+    # AI 续跑声明草案：与规则草案两条独立链路，写回仍走 /api/resume-rules。
+    # ------------------------------------------------------------------
+
+    @app.post('/api/ai/resume-analyze')
+    def analyze_ai_resume(body: AIResumeAnalyzeRequest) -> dict:
+        """分析日志产出续跑声明草案。不写任何文件，写入需人工确认后走 /api/resume-rules。"""
+        if not AIConfig().enabled:
+            raise HTTPException(status_code=400, detail='AI 分析未启用，请先在设置里打开开关')
+        try:
+            return ai_analyzer.analyze_resume(body.profile_id, body.log_path)
+        except log_rules.RuleFileError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ai_analyzer.AIAnalysisError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post('/api/ai/resume-dryrun')
+    def dryrun_ai_resume(body: AIResumeDryRunRequest) -> dict:
+        """用真实日志验证续跑声明能否生效（证据词命中、适配器可用）。不写任何文件。"""
+        try:
+            return ai_analyzer.dry_run_resume(body.profile_id, body.log_path, body.resume)
+        except log_rules.RuleFileError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ai_analyzer.AIAnalysisError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post('/api/dialog/pick')
     def pick_dialog(body: DialogRequest) -> dict:

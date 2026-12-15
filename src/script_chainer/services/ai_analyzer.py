@@ -832,3 +832,470 @@ def apply_rules(profile_id: str, rules: list[dict]) -> dict:
     """
     cleaned = clean_rules(rules, '没有勾选任何规则，未做修改')
     return log_rules.replace_rules(profile_id, cleaned)
+
+
+# ======================================================================
+# AI 续跑声明草案（resume 段）—— 与日志规则草案分开的两条链路。
+# 同样守三条约束：AI 不落盘、草案必须过校验、只发脱敏摘要。
+# 续跑声明的效果要落在「哪些任务能被确认成功」上，所以试跑验证以
+# 证据词/任务名在真实日志里的命中为准，而不是看正则是否合法。
+# ======================================================================
+
+_RESUME_FIELD_LABELS = {
+    'adapter': '适配器',
+    'period': '账本周期',
+    'never_skip': '永不跳过的任务',
+    'tasks': '单任务账本周期',
+    'markers': '任务执行证据',
+}
+_RESUME_FIELDS = tuple(_RESUME_FIELD_LABELS)
+
+# 日志格式 → 通常配套的适配器；只用于风险提示，不强制覆盖用户选择
+_FORMAT_ADAPTER = {
+    'bettergi': 'bettergi_onedragon',
+    'maa': 'maa_direct_run',
+    'one_dragon': 'zzz_onedragon',
+}
+
+_RESUME_SYSTEM_PROMPT = """你是「千机链」的失败重跑续跑配置工程师。千机链串行调度游戏自动化脚本，\
+脚本失败重跑时，续跑机制读取日志判断「哪些任务已经确认成功」，从而跳过它们、只重跑没成功的。
+
+你要读日志样本，产出一份续跑声明草案。只允许输出下面这五个字段：
+
+- adapter：适配器 id，必须从我给出的「可用适配器」里选一个；拿不准就留空字符串。
+- period：账本周期，只能是 daily（按天）或 weekly（按自然周）；拿不准用 daily。
+- never_skip：永不跳过的任务名数组，支持 * 通配。只放「前提类」任务（切换账号、启动游戏这类一旦跳过后面就跑偏的任务）；没有就给空数组。
+- tasks：任务名 → daily/weekly 的映射。只放周常任务（周本、每周秘境这类跨天重跑不该重做的）；没有就给空对象。
+- markers：任务名 → 证据词数组。证据词用来确认「这一段确实是这个任务在做」，必须满足：
+  1. 在日志样本里真实出现过的原文片段，不要凭空想象；
+  2. 只属于这个任务，不和其他任务共用（会误判成功）；
+  3. 证明任务做了实事，而不只是进了界面。
+  没有可靠证据就给空对象——宁可不配，也不要给会误判成功的词。
+
+硬性要求（不满足的程序会直接丢弃该字段）：
+1. 不要输出 config_dir / log_dir / instance / port 这类路径或实例字段，它们由程序用默认值，不要猜。
+2. 不要输出 enabled 开关，是否启用由人工决定。
+3. tasks 的值只能是 daily 或 weekly；never_skip / markers 必须是数组 / 映射。
+4. 任务名、证据词只依据样本里真实出现的文本，不要编造。
+
+只输出 JSON，不要注释、不要 markdown 代码块：
+{"resume": {"adapter": "...", "period": "daily", "never_skip": [], "tasks": {}, "markers": {}}, \
+"reasons": {"adapter": "一句中文依据", "period": "...", "never_skip": "...", "tasks": "...", "markers": "..."}}"""
+
+
+def _available_adapters() -> list[dict]:
+    """本机已注册的续跑适配器自述；拿不到时返回空列表（不让分析崩掉）。"""
+    try:
+        from script_chainer.services import resume
+
+        return resume.adapters()
+    except Exception:  # pragma: no cover - 适配器缺失属打包问题
+        return []
+
+
+def build_resume_messages(
+    config: AIConfig,
+    adapters: list[dict],
+    sample_text: str,
+    meta: dict,
+    current: dict,
+) -> list[dict]:
+    """按续跑声明的口径拼 system + user 两条消息。"""
+    available = [
+        {'id': item.get('id', ''), 'name': item.get('name', ''), 'desc': item.get('desc', '')}
+        for item in adapters
+    ]
+    current_brief = {
+        key: current[key] for key in _RESUME_FIELDS
+        if key in current and current[key] not in (None, '', [], {})
+    }
+    payload = {
+        'log_format': meta['log_format'],
+        'records': meta['records'],
+        'error_like_records': meta['error_lines'],
+        'available_adapters': available,
+        'current_resume': current_brief,
+        'sample_note': (
+            '下面是日志样本（已脱敏）。方括号里的时间与级别只作上下文；「⏎」表示原日志里的换行。'
+            '现有声明仅供参考：正确且仍适用的保留，样本里找不到依据的不要照抄。'
+        ),
+        'sample': sample_text,
+    }
+    if config.prompt_extra:
+        payload['domain_notes'] = config.prompt_extra
+    return [
+        {'role': 'system', 'content': _RESUME_SYSTEM_PROMPT},
+        {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)},
+    ]
+
+
+def parse_resume_draft(text: str) -> tuple[dict, dict]:
+    """把模型输出解析成 (resume 字段字典, 理由字典)。容错同规则草案。"""
+    candidates = [m.group(1) for m in _FENCE.finditer(text)]
+    candidates.append(text)
+    payload: dict | None = None
+    for raw in candidates:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            payload = data
+            break
+    if payload is None:
+        start, end = text.find('{'), text.rfind('}')
+        if start >= 0 and end > start:
+            try:
+                data = json.loads(text[start:end + 1])
+                if isinstance(data, dict):
+                    payload = data
+            except ValueError:
+                pass
+    if payload is None:
+        raise AIAnalysisError(f'模型输出不是合法 JSON，无法解析续跑声明：{_short(text, 200)}')
+
+    resume = payload.get('resume') or payload.get('declaration') or {}
+    if not isinstance(resume, dict):
+        raise AIAnalysisError('续跑声明的 resume 不是对象')
+    # 兼容模型直接把五个字段铺在顶层的情况
+    if not resume:
+        resume = {key: payload[key] for key in _RESUME_FIELDS if key in payload}
+    reasons = payload.get('reasons')
+    if isinstance(reasons, str):
+        reasons = {}
+    if not isinstance(reasons, dict):
+        reasons = {}
+    return resume, reasons
+
+
+def _text_list(value, limit: int = 40) -> tuple[list[str], bool]:
+    """把值规整成去空、去重的字符串列表；第二项表示原值类型是否合法。"""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return [], False
+    out: list[str] = []
+    for item in value:
+        text = str(item).strip()
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= limit:
+            break
+    return out, True
+
+
+def clean_resume_draft(
+    resume: dict,
+    reasons: dict | None = None,
+    log_format: str = 'plain',
+    adapters: list[dict] | None = None,
+) -> dict:
+    """校验并规范化 AI 的续跑声明草案，产出可展示的字段报告（不写文件）。
+
+    返回 ``draft``（可直接交给 ResumeRuleFields 编辑 / 写回）、``fields``
+    （逐字段理由与状态）、``rejected``（被丢弃的字段）。
+    """
+    reasons = reasons if isinstance(reasons, dict) else {}
+    adapters = adapters or []
+    ids = {str(item.get('id') or '') for item in adapters}
+    expected = _FORMAT_ADAPTER.get(str(log_format or ''))
+
+    draft: dict = {}
+    fields: list[dict] = []
+    rejected: list[dict] = []
+
+    def label(key: str) -> str:
+        return _RESUME_FIELD_LABELS.get(key, key)
+
+    def add_field(key: str, value, status: str, reason: str, *, show: bool = True) -> None:
+        fields.append({
+            'key': key, 'label': label(key), 'value': value,
+            'status': status, 'reason': str(reasons.get(key) or reason or '').strip(),
+        })
+        if show and status in ('ok', 'risky'):
+            draft[key] = value
+
+    # adapter：必须用本机认识的平台；模型给错时按日志格式兜底，但标 risky 让人工确认
+    raw_adapter = str(resume.get('adapter') or '').strip()
+    if raw_adapter in ids:
+        add_field('adapter', raw_adapter, 'ok', '本机已注册该适配器')
+    else:
+        fallback = expected if expected and expected in ids else ''
+        if raw_adapter and not fallback:
+            msg = f'模型给的适配器 {raw_adapter} 本机不认识，且无法从日志格式推断，请人工选择'
+        elif fallback:
+            msg = (f'模型给的适配器 {raw_adapter or "(空)"} 本机不可用，'
+                   f'已按日志格式推断为 {fallback}，请确认')
+        else:
+            msg = '没有可用适配器，请人工选择'
+        add_field('adapter', fallback, 'risky' if fallback else 'rejected', msg, show=bool(fallback))
+        if not fallback:
+            rejected.append({'key': 'adapter', 'label': label('adapter'),
+                             'value': raw_adapter, 'reason': msg})
+
+    # period：严格二值
+    raw_period = str(resume.get('period') or '').strip().lower()
+    if raw_period in ('daily', 'weekly'):
+        add_field('period', raw_period, 'ok', '周期合法')
+    else:
+        msg = f'账本周期只能是 daily / weekly，模型给了 {raw_period or "(空)"}；按 daily 处理'
+        add_field('period', 'daily', 'risky', msg)
+        rejected.append({'key': 'period', 'label': label('period'),
+                         'value': resume.get('period'), 'reason': msg})
+
+    # never_skip：字符串数组
+    if 'never_skip' in resume:
+        items, valid = _text_list(resume.get('never_skip'))
+        if valid:
+            add_field('never_skip', items, 'ok', '前提任务名单')
+        else:
+            msg = '永不跳过的任务必须是数组，已忽略该字段'
+            add_field('never_skip', [], 'rejected', msg, show=False)
+            rejected.append({'key': 'never_skip', 'label': label('never_skip'),
+                             'value': resume.get('never_skip'), 'reason': msg})
+
+    # tasks：任务名 → daily/weekly
+    if 'tasks' in resume:
+        raw_tasks = resume.get('tasks')
+        if isinstance(raw_tasks, dict):
+            tasks: dict[str, str] = {}
+            dropped: list[str] = []
+            for name, value in raw_tasks.items():
+                task = str(name).strip()
+                period = str(value).strip().lower() if isinstance(value, str) else str(value or '').strip().lower()
+                if not task:
+                    continue
+                if period in ('daily', 'weekly'):
+                    tasks[task] = period
+                else:
+                    dropped.append(task)
+            msg = '单任务周期合法'
+            if dropped:
+                msg += f'；已丢弃周期非法的任务：{"、".join(dropped)}'
+            add_field('tasks', tasks, 'ok', msg)
+        else:
+            msg = '单任务账本周期必须是「任务名: daily/weekly」映射，已忽略该字段'
+            add_field('tasks', {}, 'rejected', msg, show=False)
+            rejected.append({'key': 'tasks', 'label': label('tasks'),
+                             'value': raw_tasks, 'reason': msg})
+
+    # markers：任务名 → 证据词数组
+    if 'markers' in resume:
+        raw_markers = resume.get('markers')
+        if isinstance(raw_markers, dict):
+            markers: dict[str, list[str]] = {}
+            for name, words in raw_markers.items():
+                task = str(name).strip()
+                items, valid = _text_list(words)
+                if task and valid and items:
+                    markers[task] = items
+            add_field('markers', markers, 'ok', '证据词名单（将在试跑里逐词验证命中）')
+        else:
+            add_field('markers', {}, 'rejected', '任务执行证据必须是「任务名 = 证据词」映射，已丢弃')
+
+    return {'draft': draft, 'fields': fields, 'rejected': rejected}
+
+
+def analyze_resume(profile_id: str, log_path: str) -> dict:
+    """分析日志产出续跑声明草案（不写任何文件）。"""
+    config = AIConfig()
+    if not config.has_api_key:
+        raise AIAnalysisError('还没有配置 API Key，请先到设置页填写并保存（本地模型可填任意占位符）')
+
+    profile = log_rules.get_profile(profile_id)
+    records, files, truncated = log_rules.load_records(log_path, profile.get('probe'))
+    sample_text, meta = sample_log(records, config.max_sample_chars)
+    meta['files'] = len(files)
+    meta['file_names'] = [path.name for path in files[:8]]
+    meta['scan_truncated'] = truncated
+
+    adapters = _available_adapters()
+    messages = build_resume_messages(config, adapters, sample_text, meta, profile.get('resume') or {})
+    result = call_chat(config, messages)
+    raw_resume, reasons = parse_resume_draft(result['content'])
+    checked = clean_resume_draft(raw_resume, reasons, meta['log_format'], adapters)
+
+    analysis_log = [
+        {'level': 'info', 'message': f'规则集：{profile["name"]}（{profile["id"]}）'},
+        {'level': 'info', 'message': f'续跑段现状：{"已声明 " + str((profile.get("resume") or {}).get("adapter")) if (profile.get("resume") or {}).get("adapter") else "未声明适配器"}'},
+        {
+            'level': 'info',
+            'message': (f'日志扫描：{meta["files"]} 个文件 / {meta["records"]} 条记录'
+                        f'（含 {meta["error_lines"]} 条错误倾向记录，格式 {meta["log_format"]}）'),
+        },
+        {
+            'level': 'info',
+            'message': f'样本摘要：{meta["samples"]} 行 / {meta["chars"]} 字符'
+                       + ('（已截断，可缩小日志范围）' if meta['truncated'] else ''),
+        },
+        {'level': 'info', 'message': f'本机适配器：{len(adapters)} 个，已交给模型从中选择'},
+        {
+            'level': 'info',
+            'message': f'调用模型：{result["model"]}，耗时 {result["elapsed_ms"] / 1000:.1f} 秒，'
+                       f'token {result["usage"]["prompt_tokens"]}+{result["usage"]["completion_tokens"]}',
+        },
+    ]
+    if result['truncated']:
+        analysis_log.append({'level': 'warn', 'message': '模型输出被截断，声明可能不完整，建议调大最大输出 token 后重试'})
+    for item in checked['fields']:
+        level = 'ok' if item['status'] == 'ok' else 'warn'
+        analysis_log.append({
+            'level': level,
+            'message': f'{item["label"]}（{item["status"]}）：{item["reason"] or "—"}',
+        })
+    for item in checked['rejected']:
+        analysis_log.append({'level': 'warn', 'message': f'拒绝 {item["label"]}：{item["reason"]}'})
+    analysis_log.append({'level': 'ok', 'message': '分析完成，等待人工确认；尚未写入规则文件'})
+
+    return {
+        'profile_id': profile['id'],
+        'profile_name': profile['name'],
+        'log_path': str(log_path),
+        'log': meta,
+        'draft': checked['draft'],
+        'fields': checked['fields'],
+        'rejected': checked['rejected'],
+        'adapters': adapters,
+        'analysis_log': analysis_log,
+        'raw_output': result['content'],
+        'truncated': result['truncated'],
+        'usage': result['usage'],
+        'model': result['model'],
+        'elapsed_ms': result['elapsed_ms'],
+    }
+
+
+def _wildcard_pattern(text: str) -> re.Pattern | None:
+    """把 never_skip 的通配名转成「子串命中」正则（* 匹配任意片段）。"""
+    parts = [re.escape(part) for part in str(text or '').split('*')]
+    if not parts or not any(parts):
+        return None
+    try:
+        return re.compile('.*'.join(parts))
+    except re.error:  # pragma: no cover - escape 后几乎不可能失败
+        return None
+
+
+def dry_run_resume(profile_id: str, log_path: str, resume: dict) -> dict:
+    """用真实日志验证续跑声明，逐项给出能否生效的判定（不写文件）。
+
+    续跑的效果是「哪些任务被确认成功」，因此判据是证据词/任务名在日志里
+    的命中数：证据词 0 命中意味着该任务永远不会被确认成功，等于白配。
+    路径、周期这类声明性字段不从日志判对错，只给说明。
+    """
+    if not isinstance(resume, dict) or not resume:
+        raise AIAnalysisError('续跑声明为空，无法试跑')
+
+    profile = log_rules.get_profile(profile_id)
+    records, files, truncated = log_rules.load_records(log_path, profile.get('probe'))
+    texts = ['\n'.join(rec['lines']) for rec in records if rec.get('lines')]
+
+    adapters = _available_adapters()
+    ids = {str(item.get('id') or '') for item in adapters}
+    name_of = {str(item.get('id') or ''): str(item.get('name') or item.get('id') or '') for item in adapters}
+    fmts = {rec.get('fmt') for rec in records if rec.get('fmt')}
+    log_format = next(iter(fmts)) if len(fmts) == 1 else ('mixed' if fmts else 'plain')
+
+    items: list[dict] = []
+
+    def add(field: str, label: str, value, verdict: str, verdict_label: str,
+            reason: str, hits: int = 0) -> None:
+        items.append({
+            'field': field, 'label': label, 'value': value,
+            'verdict': verdict, 'verdict_label': verdict_label,
+            'reason': str(reason or ''), 'hits': int(hits),
+        })
+
+    # 适配器：硬校验（本机是否注册）+ 软提示（与日志格式是否配套）
+    adapter = str(resume.get('adapter') or '').strip()
+    if not adapter:
+        add('adapter', '适配器', adapter, 'error', '错误', '未选择适配器：重跑时不会启用续跑')
+    elif adapter not in ids:
+        add('adapter', '适配器', adapter, 'error', '错误', f'本机不认识适配器 {adapter}，运行器会按「不启用续跑」整条重跑')
+    else:
+        add('adapter', '适配器', adapter, 'pass', '正常', f'适配器可用：{name_of.get(adapter, adapter)}')
+    expected = _FORMAT_ADAPTER.get(log_format)
+    if adapter and expected and adapter != expected:
+        add('adapter', '适配器', adapter, 'risk', '风险',
+            f'日志格式是 {log_format}，通常与 {expected} 配套；当前声明 {adapter}，请确认是否为这份日志的工具')
+
+    # 证据词：逐词在日志里查命中，0 命中 = 该任务无法被确认成功
+    markers = resume.get('markers') if isinstance(resume.get('markers'), dict) else {}
+    for name, words in markers.items():
+        task = str(name).strip()
+        word_list, _ = _text_list(words)
+        for word in word_list:
+            hits = sum(1 for text in texts if word in text)
+            if hits:
+                add('markers', task, word, 'pass', '正常', '证据词在日志里出现，可用于确认该任务', hits)
+            else:
+                add('markers', task, word, 'miss', '未命中',
+                    '证据词在日志里一次都没出现：该任务将无法被确认成功，重跑时不会跳过', 0)
+
+    # 永不跳过 / 单任务周期里的任务名：在日志里是否出现过（弱提示）
+    never_skip, _ = _text_list(resume.get('never_skip'))
+    for task in never_skip:
+        pattern = _wildcard_pattern(task)
+        hits = sum(1 for text in texts if pattern and pattern.search(text)) if pattern else 0
+        if hits:
+            add('never_skip', '永不跳过', task, 'pass', '正常', '任务名在日志里出现', hits)
+        else:
+            add('never_skip', '永不跳过', task, 'miss', '未命中',
+                '日志里找不到这个任务名：可能名字不对，或本轮没有跑到该任务', 0)
+
+    tasks = resume.get('tasks') if isinstance(resume.get('tasks'), dict) else {}
+    for name, value in tasks.items():
+        task = str(name).strip()
+        hits = sum(1 for text in texts if task and task in text)
+        if hits:
+            add('tasks', task, value, 'pass', '正常', f'任务名在日志里出现，按 {value} 记账', hits)
+        else:
+            add('tasks', task, value, 'miss', '未命中',
+                f'日志里找不到这个任务名：本轮没跑到它，无法验证 {value} 周期是否合适', 0)
+
+    # 声明性字段：不从日志判对错，只列说明
+    if 'period' in resume:
+        add('period', '账本周期', resume.get('period'), 'pass', '声明',
+            '账本周期是策略选择，不由日志决定；daily 按天失效，weekly 按自然周失效')
+
+    order = {'error': 0, 'risk': 1, 'miss': 2, 'pass': 3}
+    items.sort(key=lambda entry: order.get(entry['verdict'], 9))
+    counts = {'pass': 0, 'risk': 0, 'miss': 0, 'error': 0}
+    for entry in items:
+        counts[entry['verdict']] = counts.get(entry['verdict'], 0) + 1
+
+    run_log = [
+        {'level': 'info', 'message': f'规则集：{profile["name"]}（{profile["id"]}）'},
+        {'level': 'info', 'message': f'试跑日志：{len(files)} 个文件 / {len(records)} 条记录，格式 {log_format}'},
+        {'level': 'info', 'message': f'验证项：{len(items)} 条（正常 {counts["pass"]} / 风险 {counts["risk"]} / 未命中 {counts["miss"]} / 错误 {counts["error"]}）'},
+    ]
+    for entry in items:
+        if entry['verdict'] in ('error', 'risk', 'miss'):
+            run_log.append({
+                'level': 'warn',
+                'message': f'{entry["verdict_label"]} {entry["label"]} {entry["value"]}：{entry["reason"]}',
+            })
+    if counts['error'] or counts['miss']:
+        run_log.append({'level': 'warn', 'message': '存在无法生效的声明，请逐条核对后再决定是否写回'})
+    else:
+        run_log.append({'level': 'ok', 'message': '试跑通过，人工确认无误后可写回 resume 段'})
+
+    return {
+        'profile_id': profile['id'],
+        'profile_name': profile['name'],
+        'log_path': str(log_path),
+        'log': {
+            'files': len(files), 'records': len(records),
+            'truncated': truncated, 'log_format': log_format,
+            'file_names': [path.name for path in files[:8]],
+        },
+        'items': items,
+        'run_log': run_log,
+        'summary': {
+            'total': len(items), **counts,
+            'safe': counts['error'] == 0 and counts['miss'] == 0,
+        },
+    }

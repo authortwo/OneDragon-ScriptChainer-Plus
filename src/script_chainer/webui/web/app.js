@@ -2479,6 +2479,12 @@ function RulesPage({ data, notify }) {
   const [chainScripts, setChainScripts] = useState([]);
   const [scriptIndex, setScriptIndex] = useState(0);
   const [applying, setApplying] = useState(false);
+  // 两个 tab：运行状态规则集（rules/stall/loop 展示与应用）/ 错误重试规则集（resume 声明手动编辑）
+  const [rulesTab, setRulesTab] = useAIState('rulesTab', 'runtime');
+  const [resumeDecl, setResumeDecl] = useState({});
+  const [resumeEdit, setResumeEdit] = useState({});
+  const [resumeLoadedFor, setResumeLoadedFor] = useState('');
+  const [resumeSaving, setResumeSaving] = useState(false);
 
   const gameOptions = data.options.game || [];
   const gameLabel = (value) => {
@@ -2578,6 +2584,48 @@ function RulesPage({ data, notify }) {
     })();
   }, [chainName]);
 
+  // 适配器自述供 ResumeRuleFields 翻译字段名与专属细项
+  useEffect(() => { loadResumeAdapters(); }, []);
+
+  // profile 里已带 resume 段，切规则集时同步到编辑区，不沿用上一家的声明
+  useEffect(() => {
+    if (!profile || !profile.id || profile.error) return;
+    if (resumeLoadedFor === profile.id) return;
+    const declaration = profile.resume || {};
+    setResumeDecl(declaration);
+    setResumeEdit({ ...declaration });
+    setResumeLoadedFor(profile.id);
+  }, [profile, resumeLoadedFor]);
+
+  const saveResumeRules = async () => {
+    if (!activeId) { notify('先选择规则集', true); return; }
+    // 只提交真正改过的键；没渲染出来的字段交给后端原样保留
+    const changes = {};
+    const keys = new Set([...Object.keys(resumeDecl), ...Object.keys(resumeEdit)]);
+    keys.forEach((key) => {
+      if (JSON.stringify(resumeDecl[key]) === JSON.stringify(resumeEdit[key])) return;
+      changes[key] = resumeEdit[key] === undefined ? null : resumeEdit[key];
+    });
+    if (!Object.keys(changes).length) { notify('续跑声明没有改动', true); return; }
+    setResumeSaving(true);
+    try {
+      const payload = await api('/api/resume-rules', {
+        method: 'POST',
+        body: JSON.stringify({ profile_id: activeId, changes }),
+      });
+      const declaration = (payload.profile && payload.profile.resume) || {};
+      setResumeDecl(declaration);
+      setResumeEdit({ ...declaration });
+      setProfiles(payload.profiles || profiles);
+      setProfile((current) => (current ? { ...current, resume: declaration } : current));
+      notify(`续跑声明已写回 ${activeId}（v${payload.profile.version}）。要在脚本里生效，还需到「运行状态规则集」tab 点「应用到脚本」`);
+    } catch (error) {
+      notify(error.message, true);
+    } finally {
+      setResumeSaving(false);
+    }
+  };
+
   const importFile = async () => {
     const path = await pickPath('pick_file', '');
     if (!path) return;
@@ -2652,11 +2700,87 @@ function RulesPage({ data, notify }) {
 
   const chains = data.chains || [];
 
+  const rulesTabBar = html`<div class="tabs" style=${{ padding: '0 2px 14px' }}>
+    <button
+      class=${'tab' + (rulesTab === 'runtime' ? ' active' : '')}
+      onClick=${() => setRulesTab('runtime')}
+    >运行状态规则集</button>
+    <button
+      class=${'tab' + (rulesTab === 'retry' ? ' active' : '')}
+      onClick=${() => setRulesTab('retry')}
+    >错误重试规则集</button>
+  </div>`;
+
+  // 错误重试 tab：手动编辑 resume 声明（AI 生成请到 AI 日志分析页）
+  const retryRulesPanel = html`
+    <${Card}
+      title="规则集"
+      sub="手动编辑这个规则集的错误重试（resume）声明"
+      icon="scroll-text"
+    >
+      <div class="rule-game-bar">
+        <span class="rule-game-label">游戏</span>
+        <select class="input rule-game-select" value=${game} onChange=${(e) => pickGame(e.target.value)}>
+          <option value="">全部游戏</option>
+          ${supportedGames.map((item) => html`<option value=${item.value} key=${item.value}>${item.label}</option>`)}
+        </select>
+        <span class="small muted grow">切换游戏会加载对应规则集；与「运行状态规则集」tab 共用同一份选择</span>
+      </div>
+      ${visibleProfiles.length
+        ? html`<div class="profile-list">
+            ${visibleProfiles.map((item) => html`<button
+              key=${item.id}
+              class=${'profile-item' + (item.id === activeId ? ' active' : '')}
+              onClick=${() => loadProfile(item.id)}
+            >
+              <span class="profile-name">${item.name}</span>
+              <span class="profile-meta">
+                ${item.error
+                  ? html`<span class="tag tag-empty">文件有误</span>`
+                  : html`<span>${(item.games || []).length ? item.games.map(gameLabel).join(' / ') : '通用'} · ${item.total} 条规则</span>`}
+              </span>
+            </button>`)}
+          </div>`
+        : html`<${EmptyState} icon="scroll-text" title="还没有规则文件" desc="先加载一个 .yml 规则集" />`}
+    <//>
+
+    ${profile && !profile.error
+      ? html`<${Card}
+          title="错误重试声明"
+          icon="repeat"
+          sub=${`${profile.name} · 只改规则集文件的 resume 段，写前自动备份`}
+        >
+          <div class="notice hint" style=${{ marginBottom: '12px' }}>
+            <${Icon} name="info" size=${14} />
+            <div class="grow">
+              这里手动维护 <code>resume</code> 段：只覆盖真正改过的键，段内注释与 fail_fast / stall / loop /
+              rules 等段落逐字保留。想让 AI 读日志生成草案，到「AI日志分析」页的「错误重试规则集」tab。
+              保存后还要在「运行状态规则集」tab 点「应用到脚本」，脚本才会用上新声明。
+            </div>
+          </div>
+          ${resumeLoadedFor !== profile.id
+            ? html`<div class="notice hint">读取规则集的续跑声明…</div>`
+            : html`<${ResumeRuleFields}
+                value=${resumeEdit} onChange=${setResumeEdit} adapters=${RESUME_ADAPTERS}
+              />`}
+          <div class="detail-actions" style=${{ marginTop: '14px' }}>
+            <button class="btn btn-sm" onClick=${() => setResumeEdit({ ...resumeDecl })} disabled=${resumeSaving}>放弃改动</button>
+            <button class="btn btn-sm btn-primary" onClick=${saveResumeRules} disabled=${resumeSaving || !activeId}>
+              <${Icon} name="save" />${resumeSaving ? '保存中…' : '保存续跑声明'}
+            </button>
+          </div>
+        <//>`
+      : null}
+  `;
+
   if (loading && !profile) {
     return html`<div class="page"><${LoadingBlock} text="读取规则集…" /></div>`;
   }
 
   return html`<div class="page">
+    ${rulesTabBar}
+    ${rulesTab === 'runtime'
+      ? html`
     <${Card}
       title="规则集"
       sub=${ruleDir || '规则文件目录'}
@@ -2943,6 +3067,8 @@ function RulesPage({ data, notify }) {
         </span>
       </div>
     <//>` : null}
+      `
+      : retryRulesPanel}
   </div>`;
 }
 
@@ -3275,6 +3401,380 @@ function AIModelSettingsCard({ notify }) {
   `;
 }
 
+/* AI 续跑声明草案的字段中文名（与后端 resume 段五个可生成字段一致）。 */
+const RESUME_FIELD_LABELS = {
+  enabled: '启用续跑', adapter: '适配器', period: '账本周期',
+  never_skip: '永不跳过的任务', tasks: '单任务账本周期', markers: '任务执行证据',
+};
+
+/* AI 续跑声明向导：四步独立子流程（生成草案 → 人工确认 → 日志试跑 → 写回 resume 段）。
+   状态全部走 useAIState，切换页面不会丢；写回复用 /api/resume-rules，
+   与日志规则草案的 /api/ai/apply 是两条互不覆盖的路径。 */
+function AIResumeWizard({ notify, gotoSettings, settings, profiles, profileId, pickProfile, logPath, setLogPath, onApplied }) {
+  const [step, setStep] = useAIState('rw.step', 1);
+  const [result, setResult] = useAIState('rw.result', null);
+  const [edit, setEdit] = useAIState('rw.edit', {});
+  const [generating, setGenerating] = useAIState('rw.generating', false);
+  const [genError, setGenError] = useAIState('rw.genError', '');
+  const [showRaw, setShowRaw] = useAIState('rw.showRaw', false);
+  const [dryResult, setDryResult] = useAIState('rw.dryResult', null);
+  const [drying, setDrying] = useAIState('rw.drying', false);
+  const [dryError, setDryError] = useAIState('rw.dryError', '');
+  const [applying, setApplying] = useAIState('rw.applying', false);
+
+  // 换规则集/换日志后旧草案不再对应，清掉重来，避免把 A 的声明写进 B
+  const scope = `${profileId}|${logPath}`;
+  const [scopedTo, setScopedTo] = useAIState('rw.scopedTo', '');
+  useEffect(() => {
+    if (!scopedTo || scopedTo === scope) return;
+    setResult(null); setEdit({}); setDryResult(null); setGenError(''); setDryError(''); setStep(1);
+    setScopedTo(scope);
+  }, [scope, scopedTo]);
+
+  const generate = async () => {
+    if (!profileId) { notify('先选择规则集', true); return; }
+    if (!logPath.trim()) { notify('先选择日志文件或目录', true); return; }
+    setGenerating(true); setGenError(''); setResult(null); setDryResult(null);
+    setDryError(''); setShowRaw(false);
+    try {
+      const payload = await api('/api/ai/resume-analyze', {
+        method: 'POST',
+        body: JSON.stringify({ profile_id: profileId, log_path: logPath.trim() }),
+      });
+      setResult(payload);
+      setEdit({ enabled: true, ...(payload.draft || {}) });
+      setScopedTo(scope);
+      setStep(2);
+      notify(`续跑声明草案已生成：${(payload.fields || []).length} 个字段待确认`);
+    } catch (e) {
+      setGenError(e.message);
+      notify(e.message, true);
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const acceptDraft = () => {
+    if (!result) return;
+    setEdit({ enabled: true, ...(result.draft || {}) });
+    notify('已恢复 AI 草案原值');
+  };
+
+  const dryRun = async () => {
+    if (!edit || !Object.keys(edit).length) { notify('草案为空，无法试跑', true); return; }
+    setDrying(true); setDryError(''); setDryResult(null);
+    try {
+      const payload = await api('/api/ai/resume-dryrun', {
+        method: 'POST',
+        body: JSON.stringify({
+          profile_id: profileId, log_path: logPath.trim(), resume: edit,
+        }),
+      });
+      setDryResult(payload);
+      setStep(3);
+      notify(payload.summary.safe
+        ? `试跑通过：${payload.summary.pass} 项正常，可确认写回`
+        : `试跑发现 ${payload.summary.miss + payload.summary.error + payload.summary.risk} 项问题，请逐条核对`);
+    } catch (e) {
+      setDryError(e.message);
+      notify(e.message, true);
+    } finally {
+      setDrying(false);
+    }
+  };
+
+  const applyDraft = async () => {
+    if (!edit || !Object.keys(edit).length) { notify('草案为空，未做修改', true); return; }
+    setApplying(true);
+    try {
+      // 只提交改动过的键；值为 null 表示删除该键（如用户清掉了 AI 的某项声明）
+      const changes = {};
+      Object.keys(edit).forEach((key) => { changes[key] = edit[key]; });
+      const payload = await api('/api/resume-rules', {
+        method: 'POST',
+        body: JSON.stringify({ profile_id: profileId, changes }),
+      });
+      if (onApplied) onApplied(payload);
+      setResult(null); setEdit({}); setDryResult(null); setDryError(''); setShowRaw(false); setStep(1);
+      notify(`续跑声明已写回 ${profileId}（v${payload.profile.version}）。要在脚本里生效，还需到「日志规则」页点「应用到脚本」`);
+    } catch (e) {
+      notify(e.message, true);
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const rwSteps = [
+    { n: 1, label: '生成草案', done: step > 1 },
+    { n: 2, label: '人工确认', done: step > 2, disabled: !result },
+    { n: 3, label: '日志试跑', done: step > 3, disabled: !result || !Object.keys(edit).length },
+    { n: 4, label: '写回 resume 段', done: false, disabled: !dryResult || !Object.keys(edit).length },
+  ];
+  const rwStepsBar = html`<div class="ai-steps">
+    ${rwSteps.map((item, index) => html`
+      ${index ? html`<span class="ai-step-arrow">›</span>` : null}
+      <button
+        class=${'ai-step' + (step === item.n ? ' active' : '') + (item.done ? ' done' : '') + (item.disabled ? ' disabled' : '')}
+        onClick=${() => { if (!item.disabled) setStep(item.n); }}
+        disabled=${item.disabled}
+      >
+        <span class="ai-step-num">${item.done ? '✓' : item.n}</span>${item.label}
+      </button>
+    `)}
+  </div>`;
+
+  const FIELD_STATUS = {
+    ok: { cls: 'tag-pass', label: '可用' },
+    risky: { cls: 'tag-miss', label: '需确认' },
+    rejected: { cls: 'tag-risk', label: '已丢弃' },
+  };
+  const VERDICT = {
+    pass: { cls: 'tag-pass', label: '正常', icon: 'check-circle-2' },
+    risk: { cls: 'tag-risk', label: '风险', icon: 'alert-triangle' },
+    miss: { cls: 'tag-miss', label: '未命中', icon: 'info' },
+    error: { cls: 'tag-risk', label: '错误', icon: 'alert-circle' },
+  };
+
+  const one = html`
+    <div class="page-toolbar">
+      <div class="toolbar-note">
+        <${Icon} name="shield-check" size=${15} />
+        分析只产出草案，写入必须由你逐项确认并试跑
+      </div>
+      <div class="grow"></div>
+      <button class="btn" onClick=${() => gotoSettings && gotoSettings()} title="模型接口、更新策略等设置已移到设置页">
+        <${Icon} name="settings" />模型设置
+      </button>
+    </div>
+
+    <div class=${'notice ' + (settings.enabled ? 'hint' : 'danger')} style=${{ marginBottom: '12px' }}>
+      <${Icon} name="bot" size=${15} />
+      <div class="grow">
+        ${settings.enabled
+          ? html`模型已就绪：<span class="mono">${settings.model || '未填模型名'}</span>。要改接口或密钥，请到「设置」页。`
+          : html`AI 分析未启用。请到「设置」页配置模型接口并打开「启用 AI 分析」后再来这里。`}
+      </div>
+      ${gotoSettings
+        ? html`<button class="btn btn-sm" onClick=${() => gotoSettings()}>去设置</button>`
+        : null}
+    </div>
+
+    <${Card} title="生成续跑声明草案" icon="sparkles" sub="读日志样本 → 产出声明草案 → 在真实日志上试跑校验">
+      <div class="grid-2">
+        <${Field} label="规则集" hint="草案会写回这个规则集的 resume 段">
+          <select class="input" value=${profileId} onChange=${(e) => pickProfile(e.target.value)}>
+            ${profiles.map((item) => html`<option key=${item.id} value=${item.id}>${item.name}</option>`)}
+          </select>
+        <//>
+        <${Field} label="用途" hint="与「运行状态规则集」的日志规则草案互不影响">
+          <input class="input" value="错误重试（resume 段）" disabled />
+        <//>
+      </div>
+      <${PathInput}
+        label="日志文件或目录"
+        hint="目录会按规则集的 probe.include 挑文件；只发送抽样后的摘要，路径与密钥已脱敏"
+        value=${logPath}
+        onChange=${setLogPath}
+        kind="pick_dir"
+        pickLabel="选择目录"
+        notify=${notify}
+      />
+      <div class="notice hint" style=${{ marginBottom: '10px' }}>
+        <${Icon} name="bot" size=${15} />
+        <div class="grow">
+          读日志样本 → 生成续跑声明草案（适配器、账本周期、永不跳过的任务、周常任务、执行证据）→
+          你逐项确认 → 在真实日志上试跑 → 才写回规则集的 <code>resume</code> 段。AI 全程不写文件。
+        </div>
+      </div>
+      <div class="detail-actions">
+        <button class="btn btn-primary" onClick=${generate} disabled=${generating || !profileId || !logPath.trim()}>
+          <${Icon} name="sparkles" />${generating ? '生成中…（本地模型可能要几分钟）' : '生成续跑声明草案'}
+        </button>
+        <span class="small" style=${{ color: 'var(--t3)' }}>沿用上方选中的规则集与日志；会消耗一次模型调用</span>
+      </div>
+      ${genError
+        ? html`<div class="notice danger" style=${{ marginTop: '10px' }}>
+            <${Icon} name="alert-circle" size=${15} /><div class="grow">生成失败：${genError}</div>
+          </div>`
+        : null}
+    <//>
+
+    ${result && (result.analysis_log || []).length
+      ? html`<${Card}
+          title="分析日志"
+          icon="file-search"
+          sub=${`本次分析的过程诊断 · ${result.model} · ${Math.round(result.elapsed_ms / 1000)} 秒`}
+          actions=${html`<button class="btn btn-sm btn-primary" onClick=${() => setStep(2)}>
+            查看草案 <${Icon} name="arrow-right" size=${14} />
+          </button>`}
+        >
+          <div class="ai-log-box">
+            ${result.analysis_log.map((line) => html`<div class=${'ai-log-line ' + (line.level || '')}>
+              <span class="ai-log-tag">[${line.level || 'info'}]</span><span>${line.message}</span>
+            </div>`)}
+          </div>
+          <div style=${{ marginTop: '12px' }}>
+            <button class="btn btn-sm" onClick=${() => setShowRaw(!showRaw)}>
+              <${Icon} name=${showRaw ? 'chevron-up' : 'chevron-down'} size=${14} />
+              ${showRaw ? '收起' : '展开'}模型原始输出（${(result.raw_output || '').length} 字符）
+            </button>
+            ${showRaw
+              ? html`<pre class="ai-raw" style=${{ marginTop: '8px' }}>${result.raw_output || '(无输出)'}</pre>`
+              : null}
+          </div>
+        <//>`
+      : null}
+  `;
+
+  const two = html`
+    ${result
+      ? html`<${Card}
+          title="声明草案"
+          icon="flask-conical"
+          sub=${`${(result.fields || []).length} 个字段待确认 · ${result.model}`}
+          actions=${html`<button class="btn btn-sm" onClick=${acceptDraft}>恢复 AI 草案</button>`}
+        >
+        <div class="notice hint">
+          <${Icon} name="info" size=${14} />
+          <div class="grow">下面是 AI 给出的字段与理由。<code>需确认</code> 表示本机没有对应适配器或依据不足，请人工核对；下方表单可直接改，改完以表单为准。</div>
+        </div>
+        <div class="rule-list">
+          ${(result.fields || []).map((item) => {
+            const meta = FIELD_STATUS[item.status] || FIELD_STATUS.rejected;
+            return html`<div class="rule-row" key=${item.key}>
+              <div class="rule-head">
+                <span class=${'tag ' + meta.cls}>${meta.label}</span>
+                <span class="rule-name">${item.label}</span>
+                <span class="small mono" style=${{ color: 'var(--t3)' }}>${resumeValueText(
+                  item.key === 'period' ? 'text' : (Array.isArray(item.value) ? 'list' : (item.value && typeof item.value === 'object' ? 'map' : 'text')),
+                  item.value,
+                ).slice(0, 120) || '(空)'}</span>
+              </div>
+              ${item.reason ? html`<div class="rule-hint">${item.reason}</div>` : null}
+            </div>`;
+          })}
+        </div>
+        ${(result.rejected || []).length
+          ? html`<div class="notice danger" style=${{ marginTop: '10px' }}>
+              <${Icon} name="alert-triangle" size=${15} />
+              <div class="grow">以下字段未通过校验、未进入草案：${result.rejected.map((r) => `${r.label}（${r.reason}）`).join('；')}</div>
+            </div>`
+          : null}
+        <div style=${{ marginTop: '14px' }}>
+          <div class="rule-title">确认并编辑声明</div>
+          <${ResumeRuleFields} value=${edit} onChange=${setEdit} adapters=${RESUME_ADAPTERS} />
+        </div>
+        <div class="ai-wizard-actions">
+          <button class="btn" onClick=${() => setStep(1)}>
+            <${Icon} name="arrow-left" size=${14} />返回分析日志
+          </button>
+          <div class="grow"></div>
+          <button class="btn btn-primary" onClick=${dryRun} disabled=${drying || !Object.keys(edit).length}>
+            <${Icon} name="play" size=${14} />${drying ? '试跑中…' : '下一步：日志试跑验证'}
+          </button>
+        </div>
+        ${dryError ? html`<div class="notice danger" style=${{ marginTop: '10px' }}>试跑失败：${dryError}</div>` : null}
+        <//>`
+      : null}
+  `;
+
+  const three = html`
+    ${dryResult
+      ? html`<${Card}
+          title="试跑验证"
+          icon="flask-conical"
+          sub=${`用候选声明在真实日志上跑一遍 · ${dryResult.log.files} 个文件 / ${dryResult.log.records} 条记录`}
+          actions=${html`<button class="btn btn-sm" onClick=${dryRun} disabled=${drying}>
+            <${Icon} name="refresh-cw" />重新试跑
+          </button>`}
+        >
+        <div class=${'notice ' + (dryResult.summary.safe ? 'ok' : 'danger')} style=${{ marginBottom: '12px' }}>
+          <${Icon} name=${dryResult.summary.safe ? 'check-circle-2' : 'alert-triangle'} size=${16} />
+          <div class="grow">
+            <div>${dryResult.summary.safe
+              ? '试跑通过：声明里的任务名与证据词都能在日志里对上，可以进入写回确认'
+              : `试跑发现风险：${dryResult.summary.risk} 项风险、${dryResult.summary.error} 项错误、${dryResult.summary.miss} 项未命中，请逐条核对`}</div>
+            <div class="small">共 ${dryResult.summary.total} 项 · 格式 ${dryResult.log.log_format} · 正常 ${dryResult.summary.pass} 项</div>
+          </div>
+        </div>
+        <div class="ai-log-box" style=${{ marginBottom: '12px' }}>
+          ${dryResult.run_log.map((line) => html`<div class=${'ai-log-line ' + (line.level || '')}>
+            <span class="ai-log-tag">[${line.level || 'info'}]</span><span>${line.message}</span>
+          </div>`)}
+        </div>
+        <div class="ai-dryrun-list">
+          ${dryResult.items.map((item) => {
+            const meta = VERDICT[item.verdict] || VERDICT.pass;
+            return html`<div class="ai-dryrun-item ${item.verdict}" key=${item.field + '|' + item.label + '|' + item.value}>
+              <div class="ai-dryrun-head">
+                <span class=${'tag ' + meta.cls}><${Icon} name=${meta.icon} size=${13} />${item.verdict_label}</span>
+                <span class="rule-name">${item.label}</span>
+                <code class="rule-match" style=${{ margin: 0 }}>${String(item.value)}</code>
+                <span class="rule-hits">${item.hits ? item.hits + ' 次命中' : ''}</span>
+              </div>
+              ${item.reason ? html`<div class="rule-hint">${item.reason}</div>` : null}
+            </div>`;
+          })}
+        </div>
+        <div class="ai-wizard-actions">
+          <button class="btn" onClick=${() => setStep(2)}>
+            <${Icon} name="arrow-left" size=${14} />返回修改声明
+          </button>
+          <div class="grow"></div>
+          <button class="btn btn-primary" onClick=${() => setStep(4)}>
+            已核对，下一步确认写回 <${Icon} name="arrow-right" size=${14} />
+          </button>
+        </div>
+        <//>`
+      : null}
+  `;
+
+  const four = html`
+    <${Card}
+      title="确认写回"
+      icon="clipboard-check"
+      sub=${`下列 ${Object.keys(edit || {}).length} 项声明将写入规则集的 resume 段，写入前会再备份原文件`}
+    >
+      ${dryResult
+        ? html`<div class="notice hint">
+            <${Icon} name="info" size=${14} />
+            <div class="grow">写回只改规则集的 <code>resume</code> 段：仅覆盖下面列出的键，其余段与注释逐字保留，写前自动备份。写回后还需到「日志规则」页点「应用到脚本」，脚本才会用上新声明。</div>
+          </div>`
+        : null}
+      ${dryResult && !dryResult.summary.safe
+        ? html`<div class="notice danger" style=${{ marginTop: '12px' }}>
+            <${Icon} name="alert-triangle" size=${15} />
+            <div class="grow">试跑曾发现风险项，你已核对并决定继续写回。请再次确认下面的声明无误。</div>
+          </div>`
+        : null}
+      <div class="ai-confirm-list" style=${{ marginTop: '12px' }}>
+        ${Object.entries(edit || {}).map(([key, value]) => html`<div class="ai-confirm-item" key=${key}>
+          <span class="rule-name">${(RESUME_FIELD_LABELS && RESUME_FIELD_LABELS[key]) || key}</span>
+          <span class="ci-match">${resumeValueText(key === 'period' || key === 'adapter' || key === 'enabled' ? 'text' : (Array.isArray(value) ? 'list' : 'map'), value).slice(0, 160) || '(空)'}</span>
+        </div>`)}
+      </div>
+      <div class="ai-wizard-actions">
+        <button class="btn" onClick=${() => setStep(3)}>
+          <${Icon} name="arrow-left" size=${14} />返回试跑结果
+        </button>
+        <div class="grow"></div>
+        <button class="btn btn-primary" onClick=${applyDraft} disabled=${applying}>
+          <${Icon} name="save" />${applying ? '写回中…' : '确认写回 resume 段'}
+        </button>
+      </div>
+    <//>
+  `;
+
+  // 与「运行状态规则集」tab 完全相同的布局：进度条置顶，四步各自渲染
+  return html`
+    ${rwStepsBar}
+    ${step === 1 ? one : null}
+    ${step === 2 ? two : null}
+    ${step === 3 ? three : null}
+    ${step === 4 ? four : null}
+  `;
+}
+
 function AIPage({ notify, gotoSettings }) {
   const [settings, setSettings] = useAIState('settings', null);
   const [profiles, setProfiles] = useAIState('profiles', []);
@@ -3290,38 +3790,13 @@ function AIPage({ notify, gotoSettings }) {
   const [dryRunResult, setDryRunResult] = useAIState('dryRunResult', null);
   const [dryRunning, setDryRunning] = useAIState('dryRunning', false);
   const [dryRunError, setDryRunError] = useAIState('dryRunError', '');
-  // 规则集 resume 声明：与 AI 规则草案完全独立的两条写回路径
-  const [resumeDecl, setResumeDecl] = useAIState('resumeDecl', {});
-  const [resumeEdit, setResumeEdit] = useAIState('resumeEdit', {});
-  const [resumeLoadedFor, setResumeLoadedFor] = useAIState('resumeLoadedFor', '');
-  const [resumeSaving, setResumeSaving] = useAIState('resumeSaving', false);
+  // 两个分析放在不同 tab：运行状态规则集（日志规则草案）/ 错误重试规则集（续跑声明）
+  const [aiTab, setAiTab] = useAIState('aiTab', 'runtime');
 
+  // AI 向导 step2 需要适配器自述来渲染字段
   useEffect(() => {
     loadResumeAdapters();
   }, []);
-
-  // 切换规则集时重新读取它的 resume 段；未读出来时保持编辑区为空，不沿用上一家的声明
-  useEffect(() => {
-    if (!profileId || resumeLoadedFor === profileId) return;
-    let cancelled = false;
-    // 适配器自述与声明一起就绪，组件一次渲染就能翻译适配器名和专属字段
-    Promise.resolve(loadResumeAdapters())
-      .then(() => api(`/api/resume-rules?profile_id=${encodeURIComponent(profileId)}`))
-      .then((payload) => {
-        if (cancelled) return;
-        const declaration = payload.resume || {};
-        setResumeDecl(declaration);
-        setResumeEdit({ ...declaration });
-        setResumeLoadedFor(profileId);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setResumeDecl({});
-        setResumeEdit({});
-        setResumeLoadedFor(profileId);
-      });
-    return () => { cancelled = true; };
-  }, [profileId, resumeLoadedFor]);
 
   useEffect(() => {
     (async () => {
@@ -3345,34 +3820,6 @@ function AIPage({ notify, gotoSettings }) {
       }
     })();
   }, []);
-
-  const saveResumeRules = async () => {
-    if (!profileId) { notify('先选择规则集', true); return; }
-    // 只提交真正改过的键；没渲染出来的 markers 等字段交给后端原样保留
-    const changes = {};
-    const keys = new Set([...Object.keys(resumeDecl), ...Object.keys(resumeEdit)]);
-    keys.forEach((key) => {
-      if (JSON.stringify(resumeDecl[key]) === JSON.stringify(resumeEdit[key])) return;
-      changes[key] = resumeEdit[key] === undefined ? null : resumeEdit[key];
-    });
-    if (!Object.keys(changes).length) { notify('续跑声明没有改动', true); return; }
-    setResumeSaving(true);
-    try {
-      const payload = await api('/api/resume-rules', {
-        method: 'POST',
-        body: JSON.stringify({ profile_id: profileId, changes }),
-      });
-      const declaration = payload.profile.resume || {};
-      setResumeDecl(declaration);
-      setResumeEdit({ ...declaration });
-      setProfiles(payload.profiles || profiles);
-      notify(`续跑声明已写回 ${profileId}（v${payload.profile.version}）。要在脚本里生效，还需到「日志规则」页点「应用到脚本」`);
-    } catch (error) {
-      notify(error.message, true);
-    } finally {
-      setResumeSaving(false);
-    }
-  };
 
   const pickProfile = (id) => {
     setProfileId(id);
@@ -3617,29 +4064,6 @@ function AIPage({ notify, gotoSettings }) {
         <//>`
       : null}
 
-    <${Card}
-      title="失败重跑规则集"
-      icon="repeat"
-      sub=${profileId
-        ? `${profileId} · 只改规则集文件的 resume 段，与上面的 AI 规则写回互不影响`
-        : '先选择规则集'}
-      actions=${html`<div class="detail-actions">
-        <button class="btn btn-sm" onClick=${() => setResumeEdit({ ...resumeDecl })} disabled=${resumeSaving}>放弃改动</button>
-        <button class="btn btn-sm btn-primary" onClick=${saveResumeRules} disabled=${resumeSaving || !profileId}>
-          <${Icon} name="save" />${resumeSaving ? '保存中…' : '保存续跑声明'}
-        </button>
-      </div>`}
-    >
-      ${resumeLoadedFor !== profileId || !profileId
-        ? html`<div class="notice hint">读取规则集的续跑声明…</div>`
-        : html`<${ResumeRuleFields}
-            value=${resumeEdit} onChange=${setResumeEdit} adapters=${RESUME_ADAPTERS}
-          />`}
-      <div class="notice hint">
-        这里改的是规则集 <code>resume</code> 段：只覆盖真正改过的键，段内注释和 fail_fast / stall / loop /
-        rules 等段落逐字保留，写前自动备份。保存后还要到「日志规则」页点「应用到脚本」，脚本才会用上新声明。
-      </div>
-    <//>
   `;
 
   const stepTwo = html`
@@ -3839,12 +4263,46 @@ function AIPage({ notify, gotoSettings }) {
       : null}
   `;
 
+  // Tab 2：错误重试规则集（续跑声明）。纯 AI 生成向导，布局与运行状态 tab 对齐；
+  // 手动编辑已迁到「日志规则」页的错误重试 tab。两者共享同一份规则集/日志选择。
+  const retryPanel = html`
+    <${AIResumeWizard}
+      notify=${notify}
+      gotoSettings=${gotoSettings}
+      settings=${settings}
+      profiles=${profiles}
+      profileId=${profileId}
+      pickProfile=${pickProfile}
+      logPath=${logPath}
+      setLogPath=${setLogPath}
+    />
+  `;
+
+  const tabDefs = [
+    { id: 'runtime', label: '运行状态规则集', icon: 'activity' },
+    { id: 'retry', label: '错误重试规则集', icon: 'repeat' },
+  ];
+  const tabBar = html`<div class="tabs" style=${{ padding: '0 0 12px' }}>
+    ${tabDefs.map((tab) => html`<button
+      key=${tab.id}
+      class=${'tab' + (aiTab === tab.id ? ' active' : '')}
+      onClick=${() => setAiTab(tab.id)}
+    >
+      <${Icon} name=${tab.icon} size=${14} /> ${tab.label}
+    </button>`)}
+  </div>`;
+
   return html`<div class="page">
-    ${stepsBar}
-    ${step === 1 ? stepOne : null}
-    ${step === 2 ? stepTwo : null}
-    ${step === 3 ? stepThree : null}
-    ${step === 4 ? stepFour : null}
+    ${tabBar}
+    ${aiTab === 'runtime'
+      ? html`
+        ${stepsBar}
+        ${step === 1 ? stepOne : null}
+        ${step === 2 ? stepTwo : null}
+        ${step === 3 ? stepThree : null}
+        ${step === 4 ? stepFour : null}
+      `
+      : retryPanel}
   </div>`;
 }
 
