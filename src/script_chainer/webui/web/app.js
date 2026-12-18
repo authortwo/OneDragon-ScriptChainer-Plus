@@ -1734,7 +1734,7 @@ function PolicyPage({ data, refresh, notify }) {
         <${ToggleRow} title="启用内置常驻调度" on=${form.scheduler_enabled} onChange=${(value) => patch('scheduler_enabled', value)} />
         <${ToggleRow} title="随系统登录自启" desc="写入当前用户注册表 Run 项" on=${form.autostart_enabled} onChange=${(value) => patch('autostart_enabled', value)} />
         <div class="mt">
-          <${Field} label="跑完关机延迟（秒）" hint="0 表示不关机；仅当整条计划全部成功才会关机，有脚本失败时保持开机">
+          <${Field} label="跑完关机延迟（秒）" hint="0 表示不关机；大于 0 则无论成败，跑完都按延迟关机">
             <input class="input" type="number" value=${form.shutdown_after_run} onInput=${(e) => patch('shutdown_after_run', e.target.value)} />
           <//>
         </div>

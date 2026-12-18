@@ -471,31 +471,27 @@ def run_plan_cli(
 
 
 def _shutdown_if_configured(run_config: RunConfig, exit_code: int) -> bool:
-    """计划跑完后按配置关机，但只在本轮全部成功时才真正关机。
-
-    关机意味着人会离开电脑，链路里任何一步失败都必须留下来给人看，
-    所以失败时只记一条日志，不关机。
+    """计划跑完就按配置关机，成败一视同仁，唯一闸门是延迟秒数。
 
     Args:
         run_config: 运行配置，``shutdown_after_run`` 大于 0 表示启用了关机。
-        exit_code: 本轮 ``run_plan_once`` 的退出码，``EXIT_OK`` 才算全部成功。
+        exit_code: 本轮 ``run_plan_once`` 的退出码，仅用于日志说明，不影响关机判定。
 
     Returns:
-        True 表示已安排关机，调用方应结束常驻循环；False 表示未关机
-        （未配置关机，或本轮没有全部成功）。
+        True 表示已安排关机，调用方应结束常驻循环；False 表示未配置关机。
     """
     seconds = run_config.shutdown_after_run
     if seconds <= 0:
         return False
-    if exit_code != EXIT_OK:
+    from one_dragon.utils import cmd_utils
+    if exit_code == EXIT_OK:
+        log_line(f'本轮全部成功，按配置在 {seconds} 秒后关机，可用 shutdown /a 取消')
+    else:
         log_line(
-            f'本轮未全部成功（退出码 {exit_code}），按配置不关机，'
-            f'以便查看失败详情；确认无遗留问题后再手动关机',
+            f'本轮退出码 {exit_code}（有失败项），按配置仍在 {seconds} 秒后关机，'
+            f'可用 shutdown /a 取消',
             level='WARN',
         )
-        return False
-    from one_dragon.utils import cmd_utils
-    log_line(f'本轮全部成功，按配置在 {seconds} 秒后关机，可用 shutdown /a 取消')
     cmd_utils.shutdown_sys(seconds)
     return True
 

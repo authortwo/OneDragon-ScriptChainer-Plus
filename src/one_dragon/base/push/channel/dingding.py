@@ -10,6 +10,18 @@ from one_dragon.base.push.push_channel import PushChannel
 from one_dragon.base.push.push_channel_config import PushChannelConfigField, FieldTypeEnum
 
 
+def _markdown_body(content: str) -> str:
+    """把普通换行转成 Markdown 硬换行，避免钉钉把多行报告渲染成一段。
+
+    Markdown 里单个换行是软换行，钉钉会把连续文本合并显示；行尾补两个空格
+    才是标准硬换行。空行保持原样，用作段落分隔。
+    """
+    return '\n'.join(
+        f'{line.rstrip()}  ' if line.strip() else ''
+        for line in content.split('\n')
+    )
+
+
 class DingDingBot(PushChannel):
 
     def __init__(self):
@@ -94,7 +106,7 @@ class DingDingBot(PushChannel):
                 "markdown": {
                     "title": f"{title}\n{content}",
                     #需要在"title"中添加消息具体内容{content},否则钉钉在系统通知栏只显示{title}部分无法识别对应的具体步骤
-                    "text": f"## {title}\n\n{content}"
+                    "text": f"## {title}\n\n{_markdown_body(content)}"
                 }
             }
 

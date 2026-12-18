@@ -2263,18 +2263,13 @@ def _run_chain_locked(
             _push_chain_report(ctx, report)
             privacy_screen.stop()
 
-        # 只有整条链全部成功才关机：失败时让机器保持开机，日志和窗口都还在，
-        # 方便第一时间定位问题（一次失败就关机等于把现场也关掉了）
+        # 成败都关机：唯一闸门是延迟秒数，退出码只写进日志供事后核对
         if shutdown_delay > 0:
-            if exit_code == EXIT_OK:
-                cmd_utils.shutdown_sys(shutdown_delay)
-                print_message(f'{shutdown_delay} 秒后关机')
-            else:
-                print_message(
-                    f'本轮未全部成功（退出码 {exit_code}），'
-                    f'按「仅全部成功才关机」策略保持开机',
-                    level='ERROR',
-                )
+            cmd_utils.shutdown_sys(shutdown_delay)
+            print_message(
+                f'{shutdown_delay} 秒后关机（本轮退出码 {exit_code}）',
+                level='ERROR' if exit_code != EXIT_OK else 'PASS',
+            )
 
         print_message('5秒后关闭本窗口')
         _exit_controller.wait(5)
