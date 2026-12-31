@@ -4,7 +4,8 @@
 
 - ``games``：该文件支持的游戏（取脚本配置里的游戏进程名，如 ``YuanShen.exe``）；
   可写多个，留空表示通用，界面按所选游戏过滤规则集；
-- ``rules``（level=fatal/task/ignore）：任务级错误规则，命中即判失败或放行；
+- ``rules``（level=fatal/task/warn/ignore）：致命/任务级判失败，``warn`` 只登记警告，
+  ``ignore`` 放行；
 - ``stall``：同一行在窗口内反复出现，判原地打转；
 - ``loop``：状态机原地轮转，判状态卡死（试跑诊断用）。
 
@@ -37,9 +38,10 @@ from one_dragon.utils import os_utils
 from script_chainer.config.script_config import GameProcessName
 from script_chainer.services.script_rules import normalize_line
 
-LEVELS = ('fatal', 'task', 'ignore')
-LEVEL_LABEL = {'fatal': '致命', 'task': '任务级', 'ignore': '忽略'}
-ACTION_LABEL = {'stop_chain': '终止整条链', 'stop_task': '跳过当前任务', 'continue': '放行'}
+LEVELS = ('fatal', 'task', 'warn', 'ignore')
+LEVEL_LABEL = {'fatal': '致命', 'task': '任务级', 'warn': '仅警告', 'ignore': '忽略'}
+ACTION_LABEL = {'stop_chain': '终止整条链', 'stop_task': '跳过当前任务', 'warn': '仅警告',
+                'continue': '放行'}
 
 _MAX_FILES = 80
 _MAX_RECORDS = 200_000
@@ -167,8 +169,10 @@ def _validate(data: dict, path: Path) -> dict:
         if level not in LEVELS:
             raise RuleFileError(f'规则 {rule_id} 的 level 只能是 {" / ".join(LEVELS)}')
 
-        action = str(item.get('action') or ('stop_chain' if level == 'fatal' else
-                                            'continue' if level == 'ignore' else 'stop_task')).strip()
+        action = str(item.get('action') or (
+            'stop_chain' if level == 'fatal' else
+            'continue' if level == 'ignore' else
+            'warn' if level == 'warn' else 'stop_task')).strip()
         rules.append({
             'id': rule_id,
             'name': str(item.get('name') or rule_id),
@@ -714,21 +718,24 @@ def _maa_params(cfg: dict) -> dict:
 def runtime_rules(profile_id: str) -> dict:
     """生成可直接写进脚本配置的 fail_fast / stall / loop / resume 段。
 
-    error_patterns 由 fatal+task 规则汇总，ignore_patterns 由 ignore 规则汇总，
-    保证「界面展示的规则」与「运行时真正生效的正则」永远同源。
+    error_patterns 由 fatal+task 规则汇总，warn_patterns 由 warn 规则汇总（仅登记警告、
+    不判失败），ignore_patterns 由 ignore 规则汇总，保证「界面展示的规则」与
+    「运行时真正生效的正则」永远同源。
     """
     profile = _read(_resolve(profile_id))
     errors = [r['match'] for r in profile['rules'] if r['level'] in ('fatal', 'task')]
+    warns = [r['match'] for r in profile['rules'] if r['level'] == 'warn']
     ignores = [r['match'] for r in profile['rules'] if r['level'] == 'ignore']
     fail_fast = _fail_fast_params(profile)
     # segment_label 只给界面看，写进脚本配置没有意义
     loop = {k: v for k, v in _loop_params(profile).items() if k != 'segment_label'}
     return {
         'fail_fast': {
-            'enabled': fail_fast['enabled'] and bool(errors),
+            'enabled': fail_fast['enabled'] and bool(errors or warns),
             'action': fail_fast['action'],
             'grace_seconds': fail_fast['grace_seconds'],
             'error_patterns': errors,
+            'warn_patterns': warns,
             'ignore_patterns': ignores,
         },
         'stall': _stall_params(profile, merged=True),

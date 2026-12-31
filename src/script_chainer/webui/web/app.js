@@ -64,7 +64,7 @@ const SCRIPT_DEFAULTS = {
 };
 
 const FAIL_FAST_DEFAULTS = {
-  enabled: false, action: 'report', grace_seconds: 240, error_patterns: [], ignore_patterns: [],
+  enabled: false, action: 'report', grace_seconds: 240, error_patterns: [], warn_patterns: [], ignore_patterns: [],
 };
 const STALL_DEFAULTS = {
   enabled: true, window_minutes: 8, min_repeats: 200, grace_seconds: 60,
@@ -366,6 +366,7 @@ function ruleSummary(script) {
   const hasLoop = Object.keys(rawLoop).length > 0;
   const hasResume = Object.keys(rawResume).length > 0;
   const errorPatterns = (failFast.error_patterns || []).filter(Boolean);
+  const warnPatterns = (failFast.warn_patterns || []).filter(Boolean);
   const errorOn = hasFailFast && failFast.enabled !== false && errorPatterns.length > 0;
   const stallOn = hasStall && stall.enabled !== false;
   const loopConfigured = hasLoop;
@@ -381,6 +382,7 @@ function ruleSummary(script) {
     error: errorOn,
     errorStops: errorOn && stops,
     errorCount: errorPatterns.length,
+    warnCount: warnPatterns.length,
     errorGrace: Number(failFast.grace_seconds) || 0,
     stall: stallOn,
     stallWindow: Number(stall.window_minutes) || 0,
@@ -405,6 +407,9 @@ function ruleDetails(rules) {
   const items = [];
   if (rules.error) {
     items.push(`错误 ${rules.errorCount} 条 · 宽限 ${rules.errorGrace} 秒 · ${rules.errorStops ? '终止' : '只登记'}`);
+  }
+  if (rules.warnCount > 0) {
+    items.push(`警告 ${rules.warnCount} 条 · 命中只登记不判失败`);
   }
   if (rules.stall) {
     items.push(`打转 ${rules.stallWindow} 分钟 ≥${rules.stallRepeats} 次 · 宽限 ${rules.stallGrace} 秒`);
@@ -1013,14 +1018,16 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
       const profile = await api('/api/rules/' + encodeURIComponent(rulePick));
       const rules = profile.rules || [];
       const errors = rules.filter((r) => r.level === 'fatal' || r.level === 'task').map((r) => r.match);
+      const warns = rules.filter((r) => r.level === 'warn').map((r) => r.match);
       const ignores = rules.filter((r) => r.level === 'ignore').map((r) => r.match);
       const ff = { ...FAIL_FAST_DEFAULTS, ...(profile.fail_fast || {}) };
       const profileResume = cleanResume(profile.resume || {});
       onChange({
         fail_fast: {
           ...ff,
-          enabled: !!ff.enabled && errors.length > 0,
+          enabled: !!ff.enabled && (errors.length > 0 || warns.length > 0),
           error_patterns: errors,
+          warn_patterns: warns,
           ignore_patterns: ignores,
         },
         stall: { ...STALL_DEFAULTS, ...(profile.stall || {}) },
@@ -1028,7 +1035,7 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
         // 规则集没声明续跑就别动现有配置，否则填一次规则就把续跑清空了
         ...(Object.keys(profileResume).length ? { resume: profileResume } : {}),
       });
-      notify(`已填入「${profile.name}」：${errors.length} 条错误规则、${ignores.length} 条忽略规则`
+      notify(`已填入「${profile.name}」：${errors.length} 条错误规则、${warns.length} 条警告规则、${ignores.length} 条忽略规则`
         + (Object.keys(profileResume).length
           ? `、续跑适配器 ${resumeShortName(profileResume.adapter) || '未声明'}`
           : ''));
@@ -1320,11 +1327,14 @@ function ScriptDrawer({ script, index, total, options, onChange, onClose, onRun,
           <${Field} label="错误正则" hint="每行一条，例如 ${'\\[ERROR\\]\\[task_flow\\.py\\]'}">
             <textarea class="input mono" rows="3" value=${(failFast.error_patterns || []).join('\n')} onInput=${(e) => patchPatterns('error_patterns', e.target.value)} placeholder=${'\\[ERROR\\]'}></textarea>
           <//>
+          <${Field} label="警告正则" hint="每行一条，命中只登记到运行报告，不判失败也不重跑（如框架已自行降级恢复的异常）">
+            <textarea class="input mono" rows="2" value=${(failFast.warn_patterns || []).join('\n')} onInput=${(e) => patchPatterns('warn_patterns', e.target.value)} placeholder="执行脚本时发生异常"></textarea>
+          <//>
           <${Field} label="忽略正则" hint="每行一条，命中后不参与错误判定（噪音、框架已自愈的失败）">
             <textarea class="input mono" rows="2" value=${(failFast.ignore_patterns || []).join('\n')} onInput=${(e) => patchPatterns('ignore_patterns', e.target.value)} placeholder="DEBUG"></textarea>
           <//>
-          ${(failFast.error_patterns || []).length === 0
-            ? html`<div class="field-hint">错误正则为空时该规则不会生效。</div>`
+          ${(failFast.error_patterns || []).length === 0 && (failFast.warn_patterns || []).length === 0
+            ? html`<div class="field-hint">错误正则与警告正则都为空时该规则不会生效。</div>`
             : null}
         </div>
 
@@ -2421,6 +2431,7 @@ function NotifyPage({ data, refresh, notify }) {
 const RULE_GROUPS = [
   ['fatal', '致命', '出现即整轮无效，直接终止'],
   ['task', '任务级', '当前任务失败，跳过继续下一个'],
+  ['warn', '仅警告', '只登记到运行报告，不判失败也不重跑'],
   ['ignore', '忽略', '噪音，或框架已自愈的失败，命中不终止'],
 ];
 
@@ -2680,7 +2691,7 @@ function RulesPage({ data, notify }) {
       });
       const a = payload.applied;
       notify(
-        `已写入「${a.script}」：${a.error_patterns} 条错误规则、${a.ignore_patterns} 条忽略规则`
+        `已写入「${a.script}」：${a.error_patterns} 条错误规则、${a.warn_patterns || 0} 条警告规则、${a.ignore_patterns} 条忽略规则`
         + (a.fail_fast_action === 'stop_task' ? '（命中终止）' : '（命中只登记）')
         + (a.loop_enabled ? '、段内轮转判定' : '')
         + (a.resume_enabled ? '、失败重跑续跑' : ''),
@@ -2828,6 +2839,7 @@ function RulesPage({ data, notify }) {
             : null}
           <span class="chip"><${Icon} name="shield-alert" size=${12} />致命 ${profile.levels.fatal}</span>
           <span class="chip"><${Icon} name="circle-alert" size=${12} />任务级 ${profile.levels.task}</span>
+          <span class="chip"><${Icon} name="info" size=${12} />警告 ${profile.levels.warn || 0}</span>
           <span class="chip"><${Icon} name="bug" size=${12} />忽略 ${profile.levels.ignore}</span>
         </div>
       </div>` : null}
@@ -2934,7 +2946,7 @@ function RulesPage({ data, notify }) {
           ['日志文件', probe.files],
           ['记录数', probe.records + (probe.truncated ? '（已截断）' : '')],
           ['日志格式', LOG_FORMAT_LABEL[probe.log_format] || probe.log_format],
-          ['命中规则', (probe.hit_rules.fatal + probe.hit_rules.task + probe.hit_rules.ignore) + ' / ' + profile.total],
+          ['命中规则', (probe.hit_rules.fatal + probe.hit_rules.task + probe.hit_rules.warn + probe.hit_rules.ignore) + ' / ' + profile.total],
           ['耗时', probe.elapsed_ms + ' ms'],
         ]} />
 
@@ -3055,8 +3067,8 @@ function RulesPage({ data, notify }) {
       <div class="notice hint" style=${{ marginTop: '12px' }}>
         <${Icon} name="info" size=${14} />
         <span class="grow">
-          当前规则集会生成 ${profile.levels.fatal + profile.levels.task} 条错误规则与 ${profile.levels.ignore} 条忽略规则；
-          命中后${profile.fail_fast && profile.fail_fast.action === 'stop_task' ? '终止当前脚本' : '只登记、不终止'}。
+          当前规则集会生成 ${profile.levels.fatal + profile.levels.task} 条错误规则、${profile.levels.warn || 0} 条警告规则与 ${profile.levels.ignore} 条忽略规则；
+          命中后${profile.fail_fast && profile.fail_fast.action === 'stop_task' ? '终止当前脚本' : '只登记、不终止'}（警告规则始终只登记，不判失败）。
           忽略规则同时会合并进 stall 的过滤条件，避免「窗口失焦」这类噪音被当成卡死。
           ${profile.loop.runtime
             ? '段内轮转判定会一并写入，命中后按宽限期决定是否终止。'

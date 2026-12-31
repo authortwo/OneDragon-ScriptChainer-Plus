@@ -5,8 +5,9 @@
 #       共 12,899 条记录，其中 ERR 1,075 条、WRN 1,347 条。
 #       每条规则的 hits 是这批日志里的实测命中数，可作为「该不该留」的参考。
 #
-# 两类规则：
+# 三类规则：
 #   rules[*].level = fatal/task  → 任务级错误，运行时命中即判失败
+#   rules[*].level = warn        → 仅警告，写进运行报告但不判失败、不重跑
 #   stall / loop                 → 卡死打转，按频率与状态机进展判定
 #
 # 用法（界面「日志规则」页）：
@@ -56,8 +57,10 @@ stall:
   window_minutes: 2
   min_repeats: 18
   # 运行时喂进来的是整行原文（`[00:00:01.000] [DBG] [线程] Logger`），
-  # 不能用 ^ 锚定行首，否则这条过滤永远不生效
-  ignore_pattern: '\[DBG\]'
+  # 不能用 ^ 锚定行首，否则这条过滤永远不生效。
+  # 元素战技/爆发、采集路线的高频回显（交互或拾取、取上次点位、地图定位失败）都是
+  # 正常推进，不计入打转。
+  ignore_pattern: '(?:\[DBG\]|\[\d{2}:\d{2}:\d{2} DBG\])|(?:点按)?元素(?:战技|爆发)|(?:使用|施放|释放)技能|(?:交互或拾取：)|(?:未识别到具体路径，取上次点位)|(?:小地图位置定位失败)'
   grace_seconds: 30
 
 # ---------------------------------------------------------------------------
@@ -258,11 +261,11 @@ rules:
 
   - id: bag.salvage-missing
     name: 圣遗物分解按钮缺失
-    level: task
-    action: stop_task
+    level: ignore
+    action: continue
     match: '未找到圣遗物分解按钮'
     hits: 7
-    hint: 同「背包菜单找不到」，优先检查素材版本。
+    hint: 没有圣遗物可分解时的正常回显，不是故障，不判失败也不重跑。
 
   - id: domain.entrance-menu
     name: 秘境入口菜单未确认
@@ -298,11 +301,11 @@ rules:
 
   - id: script.exception
     name: 脚本执行异常
-    level: task
-    action: stop_task
+    level: warn
+    action: warn
     match: '执行脚本时发生异常'
     hits: 4
-    hint: JS 脚本内部抛错，看堆栈定位到具体语句。
+    hint: BetterGI 脚本异常（如地图中心识别失败），多数会自愈降级继续跑；仅登记警告，不判失败也不重跑。
 
   # ===== ignore：高频但不是错误，命中不计失败 =====
   - id: noise.js-notify-blocked

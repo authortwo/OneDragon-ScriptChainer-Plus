@@ -8,6 +8,7 @@ fail_fast:
   action: report          # report 只登记继续跑 / stop_task 终止当前脚本
   grace_seconds: 240
   error_patterns: ["\\[ERROR\\]\\[task_flow\\.py\\]", "任务 '[^']{1,40}' 执行失败"]
+  warn_patterns: ["执行脚本时发生异常"]   # 只登记警告，不判失败也不重跑
   ignore_patterns: ["DEBUG"]
 stall:
   enabled: true
@@ -79,6 +80,8 @@ class FailFastRule:
     action: str = DEFAULT_FAIL_FAST_ACTION
     """过宽限后的动作：``report`` 只登记，``stop_task`` 终止当前脚本。"""
     error_patterns: list[re.Pattern] = field(default_factory=list)
+    warn_patterns: list[re.Pattern] = field(default_factory=list)
+    """命中只登记为警告的正则：不判失败、不触发重跑，但会写进运行报告的 warnings。"""
     ignore_patterns: list[re.Pattern] = field(default_factory=list)
 
     @property
@@ -140,10 +143,11 @@ class RuleViolation:
 
 @dataclass
 class RuleNotice:
-    """已登记但不终止的规则命中（``fail_fast.action == 'report'``）。
+    """已登记但不终止的规则命中。
 
     Attributes:
-        reason: 规则类型，目前只有 ``task_error``。
+        reason: 规则类型：``task_error``（``fail_fast.action == 'report'`` 的任务级错误）
+            或 ``warning``（``fail_fast.warn_patterns`` 的仅警告命中）。
         summary: 命中的日志原文（截断）。
         at: 命中时间戳。
     """
@@ -155,6 +159,8 @@ class RuleNotice:
     @property
     def text(self) -> str:
         """给控制台/报告用的一行描述。"""
+        if self.reason == 'warning':
+            return f'命中脚本异常警告（仅登记，不判失败）：{self.summary}'
         return f'命中任务级错误（仅登记）：{self.summary}'
 
 
@@ -215,15 +221,17 @@ def parse_fail_fast(raw: object) -> FailFastRule:
     if not isinstance(raw, dict):
         return FailFastRule()
     user_patterns = _pattern_list(raw.get('error_patterns'))
+    warn_patterns = _pattern_list(raw.get('warn_patterns'))
     action = str(raw.get('action') or '').strip()
     if action not in FAIL_FAST_ACTIONS:
         action = 'stop_task' if raw.get('stop') is True else DEFAULT_FAIL_FAST_ACTION
     return FailFastRule(
-        # 未配置任何错误正则时规则无意义，直接视为关闭（内置致命模式不单独启用规则）
-        enabled=raw.get('enabled', True) is not False and bool(user_patterns),
+        # 未配置任何错误/警告正则时规则无意义，直接视为关闭（内置致命模式不单独启用规则）
+        enabled=raw.get('enabled', True) is not False and (bool(user_patterns) or bool(warn_patterns)),
         grace_seconds=max(0, _as_int(raw.get('grace_seconds'), DEFAULT_FAIL_FAST_GRACE_SECONDS)),
         action=action,
         error_patterns=[*BUILTIN_FATAL_PATTERNS, *user_patterns],
+        warn_patterns=warn_patterns,
         ignore_patterns=_pattern_list(raw.get('ignore_patterns')),
     )
 
@@ -322,6 +330,7 @@ class LogRuleMonitor:
         self._error_notified = False
         self._error_hit_at: float | None = None
         self._error_line = ''
+        self._warned: set[str] = set()
         self._counts: dict[str, deque[float]] = {}
         self._stall_key = ''
         self._stall_hit_at: float | None = None
@@ -395,6 +404,13 @@ class LogRuleMonitor:
         if not rule.enabled:
             return
         if any(pattern.search(text) for pattern in rule.ignore_patterns):
+            return
+        if any(pattern.search(text) for pattern in rule.warn_patterns):
+            # 仅警告：命中后直接登记，不进 error 判定，也不受 action/宽限影响
+            summary = text[:300]
+            if summary not in self._warned:
+                self._warned.add(summary)
+                self.notices.append(RuleNotice('warning', summary, now))
             return
         if not any(pattern.search(text) for pattern in rule.error_patterns):
             return

@@ -404,6 +404,8 @@ def parse_draft(text: str) -> list[dict]:
 def _default_action(level: str) -> str:
     if level == 'fatal':
         return 'stop_chain'
+    if level == 'warn':
+        return 'warn'
     if level == 'ignore':
         return 'continue'
     return 'stop_task'

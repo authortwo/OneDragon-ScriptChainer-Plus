@@ -943,9 +943,11 @@ select.input option { background: var(--panel); color: var(--t1); }
 }
 .rule-tag.fatal { color: var(--fail); background: rgba(255, 122, 122, .12); border-color: rgba(255, 122, 122, .3); }
 .rule-tag.task { color: var(--cfg); background: rgba(245, 189, 99, .12); border-color: rgba(245, 189, 99, .28); }
+.rule-tag.warn { color: var(--accent, #6aa9ff); background: rgba(106, 169, 255, .12); border-color: rgba(106, 169, 255, .3); }
 .rule-tag.ignore { color: var(--t3); background: transparent; border-color: var(--line2); border-style: dashed; }
 [data-theme="light"] .rule-tag.fatal { background: rgba(198, 52, 52, .09); }
 [data-theme="light"] .rule-tag.task { background: rgba(176, 118, 12, .1); }
+[data-theme="light"] .rule-tag.warn { background: rgba(46, 110, 200, .09); }
 .rule-name { font-size: 12.5px; font-weight: 600; color: var(--t1); }
 .rule-action { font-size: 11px; color: var(--t3); }
 .rule-hits {

@@ -190,7 +190,7 @@ class ProfileLoadTest(unittest.TestCase):
         profile = log_rules.get_profile('bettergi')
         self.assertEqual(profile['id'], 'bettergi')
         self.assertEqual(profile['total'], 27)
-        self.assertEqual(profile['levels'], {'fatal': 5, 'task': 15, 'ignore': 7})
+        self.assertEqual(profile['levels'], {'fatal': 5, 'task': 13, 'warn': 1, 'ignore': 8})
         self.assertEqual(profile['stall']['min_repeats'], 18)
         self.assertEqual(profile['loop']['min_iterations'], 8)
 
@@ -235,15 +235,23 @@ class RuntimeRulesTest(unittest.TestCase):
 
     def test_patterns_follow_levels(self):
         rules = log_rules.runtime_rules('bettergi')
-        # 20 条 fatal+task 进 error_patterns，7 条 ignore 进 ignore_patterns
-        self.assertEqual(len(rules['fail_fast']['error_patterns']), 20)
-        self.assertEqual(len(rules['fail_fast']['ignore_patterns']), 7)
+        # 18 条 fatal+task 进 error_patterns，1 条 warn 进 warn_patterns，8 条 ignore 进 ignore_patterns
+        self.assertEqual(len(rules['fail_fast']['error_patterns']), 18)
+        self.assertEqual(len(rules['fail_fast']['warn_patterns']), 1)
+        self.assertEqual(len(rules['fail_fast']['ignore_patterns']), 8)
         self.assertTrue(rules['fail_fast']['enabled'])
         self.assertEqual(rules['fail_fast']['grace_seconds'], 45)
 
         joined = ' '.join(rules['fail_fast']['error_patterns'])
         self.assertIn('模拟键鼠消息发送失败', joined)
         self.assertIn('经过 \\d+ 次尝试仍无法识别当前状态', joined)
+        # 圣遗物已分解完的正常回显不再判失败，也不触发重跑
+        self.assertNotIn('未找到圣遗物分解按钮', joined)
+        # 脚本异常（如地图中心识别失败）已降级为仅警告：不判失败、不触发重跑
+        self.assertNotIn('执行脚本时发生异常', joined)
+        self.assertIn('执行脚本时发生异常', rules['fail_fast']['warn_patterns'])
+        ignored = ' '.join(rules['fail_fast']['ignore_patterns'])
+        self.assertIn('未找到圣遗物分解按钮', ignored)
 
     def test_stall_ignores_noise(self):
         """失焦暂停这类每秒刷一行的日志必须被 stall 过滤掉。"""
@@ -306,7 +314,7 @@ class ProbeMaaTest(unittest.TestCase):
     def test_maafw_profile(self):
         profile = log_rules.get_profile('maafw_fixture')
         self.assertEqual(profile['total'], 16)
-        self.assertEqual(profile['levels'], {'fatal': 1, 'task': 5, 'ignore': 10})
+        self.assertEqual(profile['levels'], {'fatal': 1, 'task': 5, 'warn': 0, 'ignore': 10})
         self.assertEqual(profile['probe']['include'], ['maafw*.log'])
         self.assertEqual(profile['loop']['segment_start'], 'task start:')
         # 显式留空的 progress_pattern = 用不同节点数当推进量
@@ -386,7 +394,7 @@ class ProbeMaaGuiTest(unittest.TestCase):
     def test_runtime_profile(self):
         profile = log_rules.get_profile('maa')
         self.assertEqual(profile['id'], 'maa')
-        self.assertEqual(profile['levels'], {'fatal': 8, 'task': 2, 'ignore': 11})
+        self.assertEqual(profile['levels'], {'fatal': 8, 'task': 2, 'warn': 0, 'ignore': 11})
         self.assertEqual(profile['probe']['include'], ['gui.log*'])
         self.assertEqual(profile['fail_fast']['action'], 'report')
         # 节点级事件只写进 maafw.log、不进 stdout，loop 只能关掉
@@ -459,7 +467,7 @@ class ProbeOneDragonTest(unittest.TestCase):
 
     def test_zzz_profile(self):
         profile = log_rules.get_profile('zzz_onedragon')
-        self.assertEqual(profile['levels'], {'fatal': 5, 'task': 2, 'ignore': 12})
+        self.assertEqual(profile['levels'], {'fatal': 5, 'task': 2, 'warn': 0, 'ignore': 12})
         self.assertEqual(profile['probe']['include'], ['log.txt*'])
         # 应用边界行切段，段名给人看，正则是给机器看的
         self.assertIn('执行应用 -> 执行应用', profile['loop']['segment_start'])
@@ -855,6 +863,145 @@ class BuiltinFatalPatternTest(unittest.TestCase):
         rule = parse_fail_fast({'enabled': True, 'action': 'stop_task'})
         # 内置致命模式不单独把规则打开：用户没配 error_patterns 就是不启用
         self.assertFalse(rule.enabled)
+
+    def test_warn_patterns_alone_enable_rule(self):
+        from script_chainer.services.script_rules import parse_fail_fast
+
+        rule = parse_fail_fast({'enabled': True, 'warn_patterns': ['执行脚本时发生异常']})
+        self.assertTrue(rule.enabled)
+        self.assertEqual(len(rule.warn_patterns), 1)
+        # 警告正则不进入 error_patterns（只剩两条内置致命模式）
+        self.assertEqual(len(rule.error_patterns), 2)
+        self.assertFalse(any(p.search('执行脚本时发生异常') for p in rule.error_patterns))
+
+
+class WarnPatternTest(unittest.TestCase):
+    """warn_patterns：命中只登记警告，不判失败也不触发重跑。"""
+
+    WARN_LINE = '[05:52:33 DBG] 执行脚本时发生异常'
+    ERROR_LINE = '[05:52:40 WRN] 未能返回主界面'
+
+    def _rule(self, **kwargs):
+        from script_chainer.services.script_rules import parse_fail_fast
+
+        return parse_fail_fast({
+            'enabled': True,
+            'action': 'stop_task',
+            'grace_seconds': 45,
+            'error_patterns': ['未能返回主界面'],
+            'warn_patterns': ['执行脚本时发生异常'],
+            **kwargs,
+        })
+
+    def test_warn_line_does_not_fail_even_with_stop_task(self):
+        monitor = LogRuleMonitor(fail_fast=self._rule())
+        monitor.feed(self.WARN_LINE, now=0.0)
+        self.assertIsNone(monitor.check(now=1000.0))
+        notices = monitor.drain_notices()
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0].reason, 'warning')
+        self.assertIn('仅登记，不判失败', notices[0].text)
+        # 不进 first_error，避免被当成 error_summary
+        self.assertEqual(monitor.first_error, '')
+
+    def test_repeated_warn_registers_once(self):
+        monitor = LogRuleMonitor(fail_fast=self._rule())
+        monitor.feed(self.WARN_LINE, now=0.0)
+        monitor.feed(self.WARN_LINE, now=1.0)
+        monitor.feed(self.WARN_LINE, now=2.0)
+        self.assertEqual(len(monitor.drain_notices()), 1)
+        self.assertEqual(monitor.drain_notices(), [])
+
+    def test_real_error_still_fails(self):
+        monitor = LogRuleMonitor(fail_fast=self._rule())
+        monitor.feed(self.WARN_LINE, now=0.0)
+        monitor.feed(self.ERROR_LINE, now=1.0)
+        violation = monitor.check(now=100.0)
+        self.assertIsNotNone(violation)
+        self.assertEqual(violation.reason, 'task_error')
+        self.assertIn('未能返回主界面', violation.summary)
+
+    def test_ignore_wins_over_warn(self):
+        rule = self._rule(ignore_patterns=['执行脚本时发生异常'])
+        monitor = LogRuleMonitor(fail_fast=rule)
+        monitor.feed(self.WARN_LINE, now=0.0)
+        self.assertIsNone(monitor.check(now=1000.0))
+        self.assertEqual(monitor.drain_notices(), [])
+
+
+class BettergiCollectNoiseTest(unittest.TestCase):
+    """采集路线的高频回显不能被 stall 当成打转。"""
+
+    def test_stall_ignore_covers_collect_echo(self):
+        stall = log_rules.runtime_rules('bettergi')['stall']
+        pattern = stall['ignore_pattern']
+        for line in (
+            '[05:36:02 INF] 交互或拾取：妖精绿艾',
+            '[05:36:04 INF] 交互或拾取：调查',
+            '[05:41:18 INF] 未识别到具体路径，取上次点位',
+            '[05:41:18 DBG] 小地图位置定位失败，且当前不是主界面，进入异常处理',
+        ):
+            self.assertTrue(re.search(pattern, line), line)
+        # 真打转行仍要计数
+        self.assertFalse(re.search(pattern, '[05:41:18 INF] 第 3 次尝试未识别到当前状态，1秒后重试...'))
+
+    def test_stall_no_longer_fires_on_collect_echo(self):
+        from script_chainer.services.script_rules import parse_stall
+
+        stall = log_rules.runtime_rules('bettergi')['stall']
+        rule = parse_stall(stall)
+        monitor = LogRuleMonitor(stall=rule)
+        for i in range(60):
+            line = ('交互或拾取：妖精绿艾' if i % 2 else '未识别到具体路径，取上次点位')
+            monitor.feed(f'[05:36:{i % 60:02d} INF] {line}', now=1000.0 + i)
+        self.assertIsNone(monitor.check(now=1000.0 + 60 + stall['grace_seconds'] + 1))
+
+
+class RuleProfileWarnLevelTest(unittest.TestCase):
+    """规则集文件里的 warn 级别可被校验并汇总到 warn_patterns。"""
+
+    def test_warn_level_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / '__test_warn_level__.yml'
+            src.write_text(
+                'id: __test_warn_level__\n'
+                'name: 警告级别规则\n'
+                "games: ['YuanShen.exe']\n"
+                'rules:\n'
+                '  - id: exc\n'
+                '    match: 执行脚本时发生异常\n'
+                '    level: warn\n'
+                '  - id: bad\n'
+                '    match: 未能返回主界面\n'
+                '    level: task\n',
+                encoding='utf-8',
+            )
+            with mock.patch.object(log_rules, 'rules_dir', return_value=Path(tmp)):
+                profile = log_rules.get_profile('__test_warn_level__')
+                self.assertEqual(profile['levels'], {'fatal': 0, 'task': 1, 'warn': 1, 'ignore': 0})
+                exc = next(r for r in profile['rules'] if r['id'] == 'exc')
+                self.assertEqual(exc['level'], 'warn')
+                self.assertEqual(exc['action'], 'warn')
+                self.assertEqual(exc['level_label'], '仅警告')
+                runtime = log_rules.runtime_rules('__test_warn_level__')
+                self.assertEqual(runtime['fail_fast']['warn_patterns'], ['执行脚本时发生异常'])
+                self.assertEqual(runtime['fail_fast']['error_patterns'], ['未能返回主界面'])
+
+    def test_invalid_level_still_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / '__test_bad_level__.yml'
+            src.write_text(
+                'id: __test_bad_level__\n'
+                'name: 非法级别\n'
+                'rules:\n'
+                '  - id: x\n'
+                '    match: x\n'
+                '    level: warning\n',
+                encoding='utf-8',
+            )
+            with mock.patch.object(log_rules, 'rules_dir', return_value=Path(tmp)):
+                with self.assertRaises(log_rules.RuleFileError):
+                    log_rules.get_profile('__test_bad_level__')
 
 
 if __name__ == '__main__':

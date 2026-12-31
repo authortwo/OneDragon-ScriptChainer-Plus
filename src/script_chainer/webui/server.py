@@ -1469,6 +1469,7 @@ def create_app(on_theme_change=None, on_exit=None) -> FastAPI:
                 'index': body.index,
                 'script': target.script_display_name,
                 'error_patterns': len(rules['fail_fast']['error_patterns']),
+                'warn_patterns': len(rules['fail_fast'].get('warn_patterns') or []),
                 'ignore_patterns': len(rules['fail_fast']['ignore_patterns']),
                 'fail_fast_action': rules['fail_fast'].get('action', 'report'),
                 'loop_enabled': bool(rules['loop'].get('enabled')),
