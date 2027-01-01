@@ -190,7 +190,7 @@ class ProfileLoadTest(unittest.TestCase):
         profile = log_rules.get_profile('bettergi')
         self.assertEqual(profile['id'], 'bettergi')
         self.assertEqual(profile['total'], 27)
-        self.assertEqual(profile['levels'], {'fatal': 5, 'task': 13, 'warn': 1, 'ignore': 8})
+        self.assertEqual(profile['levels'], {'fatal': 5, 'task': 12, 'warn': 2, 'ignore': 8})
         self.assertEqual(profile['stall']['min_repeats'], 18)
         self.assertEqual(profile['loop']['min_iterations'], 8)
 
@@ -235,9 +235,9 @@ class RuntimeRulesTest(unittest.TestCase):
 
     def test_patterns_follow_levels(self):
         rules = log_rules.runtime_rules('bettergi')
-        # 18 条 fatal+task 进 error_patterns，1 条 warn 进 warn_patterns，8 条 ignore 进 ignore_patterns
-        self.assertEqual(len(rules['fail_fast']['error_patterns']), 18)
-        self.assertEqual(len(rules['fail_fast']['warn_patterns']), 1)
+        # 17 条 fatal+task 进 error_patterns，2 条 warn 进 warn_patterns，8 条 ignore 进 ignore_patterns
+        self.assertEqual(len(rules['fail_fast']['error_patterns']), 17)
+        self.assertEqual(len(rules['fail_fast']['warn_patterns']), 2)
         self.assertEqual(len(rules['fail_fast']['ignore_patterns']), 8)
         self.assertTrue(rules['fail_fast']['enabled'])
         self.assertEqual(rules['fail_fast']['grace_seconds'], 45)
@@ -250,6 +250,9 @@ class RuntimeRulesTest(unittest.TestCase):
         # 脚本异常（如地图中心识别失败）已降级为仅警告：不判失败、不触发重跑
         self.assertNotIn('执行脚本时发生异常', joined)
         self.assertIn('执行脚本时发生异常', rules['fail_fast']['warn_patterns'])
+        # 切换区域失败可自愈（BetterGI 会自动重试），也已降级为仅警告
+        self.assertNotIn('切换区域\\[[^\\]]+\\]失败', joined)
+        self.assertIn('切换区域\\[[^\\]]+\\]失败', rules['fail_fast']['warn_patterns'])
         ignored = ' '.join(rules['fail_fast']['ignore_patterns'])
         self.assertIn('未找到圣遗物分解按钮', ignored)
 
@@ -955,6 +958,34 @@ class BettergiCollectNoiseTest(unittest.TestCase):
             line = ('交互或拾取：妖精绿艾' if i % 2 else '未识别到具体路径，取上次点位')
             monitor.feed(f'[05:36:{i % 60:02d} INF] {line}', now=1000.0 + i)
         self.assertIsNone(monitor.check(now=1000.0 + 60 + stall['grace_seconds'] + 1))
+
+
+class BettergiBattleCheckNoiseTest(unittest.TestCase):
+    """战斗中的编队界面检查回显不能被 stall 当成打转。"""
+
+    def test_stall_ignore_covers_battle_check_echo(self):
+        stall = log_rules.runtime_rules('bettergi')['stall']
+        pattern = stall['ignore_pattern']
+        for line in (
+            '[05:22:42 INF] 打开编队界面检查战斗是否结束',
+            '[05:22:42 INF] 派蒙头像可见，提前跳出战斗结束检查',
+            '[05:23:03 INF] 识别到战斗结束',
+        ):
+            self.assertTrue(re.search(pattern, line), line)
+        # 真打转行仍要计数
+        self.assertFalse(re.search(pattern, '[05:41:18 INF] 未识别到具体路径，第 3 次重试'))
+
+    def test_stall_no_longer_fires_on_battle_check_echo(self):
+        from script_chainer.services.script_rules import parse_stall
+
+        stall = log_rules.runtime_rules('bettergi')['stall']
+        rule = parse_stall(stall)
+        monitor = LogRuleMonitor(stall=rule)
+        for i in range(30):
+            monitor.feed(f'[05:22:{i % 60:02d} INF] 打开编队界面检查战斗是否结束', now=1000.0 + i * 2)
+            monitor.feed(f'[05:22:{i % 60:02d} INF] 派蒙头像可见，提前跳出战斗结束检查',
+                         now=1000.0 + i * 2 + 1)
+        self.assertIsNone(monitor.check(now=1000.0 + 62 + stall['grace_seconds'] + 1))
 
 
 class RuleProfileWarnLevelTest(unittest.TestCase):

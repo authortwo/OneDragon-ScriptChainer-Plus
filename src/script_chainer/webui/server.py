@@ -852,15 +852,45 @@ def _launch_chain(name: str, debug_index: int | None) -> dict:
 
 
 def _stop_launched() -> dict:
+    """停止当前运行的脚本链。
+
+    开启提权运行时，界面拉起的子进程只是等待中的包装进程，真正执行脚本链的是
+    它通过 UAC 拉起的提权 runner（由单实例锁记录 PID）。低权限界面无法直接结束
+    提权进程，因此先写停止请求让 runner 自行退出，超时再尝试结束进程树。
+    """
+    from script_chainer.services.daemon_control import request_runner_stop, stop_process_tree
+
     with _runtime_lock:
         process = _runtime.process
-        if process is None or process.poll() is not None:
-            return {'stopped': False, 'message': '没有由控制台启动的运行实例'}
-        process.terminate()
+        launched_pid = process.pid if process is not None and process.poll() is None else None
         _runtime.process = None
         _runtime.chain = ''
         _runtime.started_at = ''
-        return {'stopped': True, 'message': '已请求结束由控制台启动的运行实例'}
+
+    holder = SingleInstanceLock('chain_runner').holder_pid
+    runner_pid = holder if holder and holder != os.getpid() and _pid_alive(holder) else None
+
+    stopped_any = False
+    problems: list[str] = []
+    if runner_pid is not None:
+        ok, message = request_runner_stop(runner_pid)
+        if ok:
+            stopped_any = True
+        else:
+            problems.append(message)
+
+    if launched_pid is not None and launched_pid != runner_pid:
+        ok, message = stop_process_tree(launched_pid)
+        if ok:
+            stopped_any = True
+        else:
+            problems.append(message)
+
+    if stopped_any:
+        return {'stopped': True, 'message': '已停止脚本链运行实例'}
+    if problems:
+        return {'stopped': False, 'message': '停止脚本链失败：' + '；'.join(problems)}
+    return {'stopped': False, 'message': '没有由控制台启动的运行实例'}
 
 
 # ----------------------------------------------------------------------

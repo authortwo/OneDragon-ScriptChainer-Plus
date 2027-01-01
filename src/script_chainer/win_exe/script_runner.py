@@ -2,6 +2,7 @@ import argparse
 import atexit
 import datetime
 import glob
+import json
 import os
 import re
 import shlex
@@ -248,17 +249,72 @@ def _try_rebind(
     return True
 
 
+STOP_REQUEST_FILE = 'runner_stop.json'
+"""界面「停止」写入的停止请求文件（位于 config/state），由 runner 在等待间隙轮询。
+
+低权限界面无法直接结束提权运行的 runner，改为写请求文件由 runner 自行退出。
+"""
+
+_STOP_CHECK_INTERVAL_SECONDS = 0.5
+
+
+def _read_stop_request() -> dict | None:
+    try:
+        data = json.loads(_state_file(STOP_REQUEST_FILE).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _discard_stale_stop_request() -> None:
+    """启动时清掉指向其他（已退出）runner 的旧停止请求。"""
+    data = _read_stop_request()
+    if data is None or data.get('pid') == os.getpid():
+        return
+    with suppress(OSError):
+        _state_file(STOP_REQUEST_FILE).unlink()
+
+
+def _consume_stop_request() -> bool:
+    """检查是否有发给本进程的停止请求；命中后删除请求文件并返回 True。"""
+    data = _read_stop_request()
+    if data is None:
+        return False
+    try:
+        target = int(data.get('pid') or 0)
+    except (TypeError, ValueError):
+        target = 0
+    if target != os.getpid():
+        return False
+    with suppress(OSError):
+        _state_file(STOP_REQUEST_FILE).unlink()
+    return True
+
+
 class _RunnerExitController:
-    """管理 runner 的退出状态和普通信号处理。"""
+    """管理 runner 的退出状态、普通信号处理与界面停止请求。"""
 
     def __init__(self) -> None:
         self._shutdown_event = threading.Event()
+        self._stop_cleanup: Callable[[], None] | None = None
+        self._next_stop_check = 0.0
 
     def wait(self, seconds: float) -> bool:
+        if (
+            self._stop_cleanup is not None
+            and not self._shutdown_event.is_set()
+            and self._poll_stop_request()
+        ):
+            cleanup = self._stop_cleanup
+            if cleanup is not None:
+                print_message('收到停止请求，结束当前脚本链')
+                self.exit(cleanup)
+            self._shutdown_event.set()
         return wait_with_cancel(self._shutdown_event, seconds)
 
     def reset(self) -> None:
         self._shutdown_event.clear()
+        self._next_stop_check = 0.0
 
     def is_shutdown_requested(self) -> bool:
         return self._shutdown_event.is_set()
@@ -271,6 +327,8 @@ class _RunnerExitController:
         sys.exit(1)
 
     def install_handlers(self, cleanup: Callable[[], None]) -> None:
+        self._stop_cleanup = cleanup
+
         def _on_exit_signal(signum, frame):
             self.exit(cleanup)
 
@@ -278,6 +336,14 @@ class _RunnerExitController:
         signal.signal(signal.SIGTERM, _on_exit_signal)
         if sys.platform == 'win32':
             signal.signal(signal.SIGBREAK, _on_exit_signal)
+
+    def _poll_stop_request(self) -> bool:
+        """低频检查停止请求文件，避免每次打印日志都读盘。"""
+        now = time.monotonic()
+        if now < self._next_stop_check:
+            return False
+        self._next_stop_check = now + _STOP_CHECK_INTERVAL_SECONDS
+        return _consume_stop_request()
 
 
 _exit_controller = _RunnerExitController()
@@ -2008,6 +2074,8 @@ def run_chain(
             print_message(f'已存在运行实例（{holder}），本次不启动', 'ERROR')
             print_message('可加 --wait 等待其结束')
         return EXIT_ALREADY_RUNNING
+
+    _discard_stale_stop_request()
 
     try:
         return _run_chain_locked(
